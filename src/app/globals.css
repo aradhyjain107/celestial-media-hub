@@ -192,6 +192,29 @@
   .tool-header .tiny-label { margin-bottom: 12px; display: block; }
   .tool-title { font-size: clamp(2.2rem, 4.5vw, 4.5rem); font-weight: 900; line-height: 0.92; letter-spacing: -0.04em; color: var(--text-main); text-transform: uppercase; margin-left: -4px; }
 
+  .trust-module-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: center;
+    gap: 8px;
+    padding: 20px 18px;
+    height: 100%;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    text-decoration: none;
+    transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), border-color 160ms cubic-bezier(0.23, 1, 0.32, 1), background-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .trust-module-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(255, 90, 0, 0.45);
+      background: rgba(255, 90, 0, 0.04);
+    }
+  }
+
   aside.sidebar { width: var(--sidebar-width); flex-shrink: 0; display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--border); overflow-x: hidden; }
   .sidebar-header { height: 48px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--border); }
   .sidebar-header h1, .sidebar-header .sidebar-brand { font-size: var(--text-title-sm, 1rem); font-weight: 800; letter-spacing: -0.02em; text-transform: uppercase; color: var(--text-main); }

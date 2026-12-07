@@ -8,12 +8,18 @@ const FOOTER_LINKS = [
   { href: '/privacy', label: 'Privacy Policy' },
 ] as const;
 
-export function StudioFooterLinks() {
+export function StudioFooterLinks({
+  flush = false,
+  centered = false,
+}: {
+  flush?: boolean;
+  centered?: boolean;
+} = {}) {
   return (
     <nav
       aria-label="Studio documentation and policy links"
       style={{
-        margin: '0 24px 32px',
+        margin: flush ? '8px 0 0' : '0 24px 32px',
         padding: '14px 20px',
         background: 'rgba(10, 10, 14, 0.65)',
         border: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.07))',
@@ -21,11 +27,20 @@ export function StudioFooterLinks() {
         display: 'flex',
         flexWrap: 'wrap',
         alignItems: 'center',
-        justifyContent: 'space-between',
+        justifyContent: centered ? 'center' : 'space-between',
+        textAlign: centered ? 'center' : undefined,
         gap: '12px 24px',
       }}
     >
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px' }}>
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: centered ? 'center' : undefined,
+          gap: '16px',
+        }}
+      >
         {FOOTER_LINKS.map((item) => (
           <Link
             key={item.href}

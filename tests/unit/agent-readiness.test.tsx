@@ -191,11 +191,14 @@ describe('Agent Readiness & Protocol Compliance Suite', () => {
       { name: '/about', Component: AboutPage, metadata: aboutMetadata, expectedCanonical: '/about' },
       { name: '/contact', Component: ContactPage, metadata: contactMetadata, expectedCanonical: '/contact' },
       { name: '/privacy', Component: PrivacyPage, metadata: privacyMetadata, expectedCanonical: '/privacy' },
-    ])('$name renders >= 500 characters of substantive copy and canonical metadata', ({ Component, metadata, expectedCanonical }) => {
+    ])('$name renders >= 500 characters of substantive copy, styled inline code, and canonical metadata', ({ Component, metadata, expectedCanonical }) => {
       expect(metadata.alternates?.canonical).toBe(expectedCanonical);
       const { container } = render(<Component />);
       const textContent = (container.textContent || '').replace(/\s+/g, ' ').trim();
       expect(textContent.length).toBeGreaterThanOrEqual(500);
+      expect(textContent).not.toContain('`');
+      expect(container.querySelector('#page-main-heading')).not.toBeNull();
+      expect(container.querySelectorAll('code').length).toBeGreaterThan(0);
     });
   });
 });
