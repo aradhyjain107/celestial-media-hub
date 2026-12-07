@@ -156,9 +156,9 @@ export function getSiteUrl(originOverride?: string): string {
 export function getSiteIdentity(siteUrl = getSiteUrl()) {
   const email =
     process.env.NEXT_PUBLIC_CONTACT_EMAIL?.trim() ||
-    '100297672+aradhyjain107@users.noreply.github.com';
-  const locality = process.env.NEXT_PUBLIC_ORG_LOCALITY?.trim() || 'New Delhi';
-  const region = process.env.NEXT_PUBLIC_ORG_REGION?.trim() || 'Delhi';
+    'aradhyjain107@gmail.com';
+  const locality = process.env.NEXT_PUBLIC_ORG_LOCALITY?.trim() || 'Rishikesh';
+  const region = process.env.NEXT_PUBLIC_ORG_REGION?.trim() || 'Uttarakhand';
   const country = process.env.NEXT_PUBLIC_ORG_COUNTRY?.trim() || 'IN';
 
   return {

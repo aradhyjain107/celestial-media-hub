@@ -154,9 +154,11 @@ describe('Agent Readiness & Protocol Compliance Suite', () => {
       const service = schema['@graph'].find((n) => n['@type'] === 'Service') as any;
 
       expect(org.contactPoint['@type']).toBe('ContactPoint');
-      expect(org.contactPoint.email).toBeTruthy();
+      expect(org.contactPoint.email).toBe('aradhyjain107@gmail.com');
       expect(org.contactPoint.contactType).toBeTruthy();
       expect(org.address['@type']).toBe('PostalAddress');
+      expect(org.address.addressLocality).toBe('Rishikesh');
+      expect(org.address.addressRegion).toBe('Uttarakhand');
       expect(org.address.addressCountry).toBe('IN');
 
       expect(app.name).toBe('Celestial Media Hub');
