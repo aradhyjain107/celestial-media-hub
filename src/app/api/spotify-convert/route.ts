@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { SpotifyInputSchema } from '../../../schemas/spotify';
+import { SpotifyInputSchema, SpotifySettingsSchema, parseCustomSpotifyCredentials, SpotifyCredentials } from '../../../schemas/spotify';
 import { executeYtdlp } from '../../../lib/media/ytdlp';
 import { createJobDir, cleanupJobDir } from '../../../lib/system/temp';
 import { randomUUID } from 'crypto';
@@ -41,9 +41,17 @@ function extractSpotifyId(url: string): { type: 'playlist' | 'album' | 'track', 
   return null;
 }
 
-async function getSpotifyAccessToken(): Promise<string | null> {
-  const clientId = process.env.SPOTIFY_CLIENT_ID;
-  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
+class SpotifyCredentialError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SpotifyCredentialError';
+  }
+}
+
+async function getSpotifyAccessToken(customCreds?: SpotifyCredentials | null): Promise<string | null> {
+  const isCustom = Boolean(customCreds?.clientId && customCreds?.clientSecret);
+  const clientId = isCustom ? customCreds!.clientId : process.env.SPOTIFY_CLIENT_ID;
+  const clientSecret = isCustom ? customCreds!.clientSecret : process.env.SPOTIFY_CLIENT_SECRET;
   if (!clientId || !clientSecret) return null;
 
   const res = await fetch('https://accounts.spotify.com/api/token', {
@@ -56,19 +64,34 @@ async function getSpotifyAccessToken(): Promise<string | null> {
     cache: 'no-store'
   });
 
-  if (!res.ok) return null;
+  if (!res || !res.ok) {
+    if (isCustom) {
+      throw new SpotifyCredentialError('Invalid Spotify Client ID or Client Secret. Verify your keys or clear both fields to use the free embed mode.');
+    }
+    return null;
+  }
   const data = await res.json();
+  if (!data?.access_token) {
+    if (isCustom) {
+      throw new SpotifyCredentialError('Invalid Spotify Client ID or Client Secret. Verify your keys or clear both fields to use the free embed mode.');
+    }
+    return null;
+  }
   return data.access_token;
 }
 
-async function fetchSpotifyApiTracks(url: string): Promise<{ name: string; tracks: { id: string; name: string }[] } | null> {
+async function fetchSpotifyApiTracks(
+  url: string,
+  customCreds?: SpotifyCredentials | null
+): Promise<{ name: string; tracks: { id: string; name: string }[] } | null> {
   const extracted = extractSpotifyId(url);
   if (!extracted) return null;
   const { type, id } = extracted;
 
-  const token = await getSpotifyAccessToken();
+  const token = await getSpotifyAccessToken(customCreds);
   if (!token) return null;
 
+  const MAX_API_PAGES = 10;
   const trackList: { id: string; name: string }[] = [];
   let name = type === 'playlist' ? 'Spotify Playlist' : (type === 'album' ? 'Spotify Album' : 'Spotify Track');
 
@@ -83,7 +106,9 @@ async function fetchSpotifyApiTracks(url: string): Promise<{ name: string; track
 
     let nextUrl: string | null = `https://api.spotify.com/v1/playlists/${id}/tracks?limit=100`;
     let trackIdx = 1;
-    while (nextUrl) {
+    let pageCount = 0;
+    while (nextUrl && pageCount < MAX_API_PAGES) {
+      pageCount++;
       const currentUrl: string = nextUrl;
       const tracksRes: Response = await fetch(currentUrl, {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -110,7 +135,9 @@ async function fetchSpotifyApiTracks(url: string): Promise<{ name: string; track
       const artist = alData.artists?.[0]?.name || '';
       let nextUrl: string | null = `https://api.spotify.com/v1/albums/${id}/tracks?limit=50`;
       let trackIdx = 1;
-      while (nextUrl) {
+      let pageCount = 0;
+      while (nextUrl && pageCount < MAX_API_PAGES) {
+        pageCount++;
         const currentUrl: string = nextUrl;
         const tracksRes: Response = await fetch(currentUrl, {
           headers: { 'Authorization': `Bearer ${token}` }
@@ -496,12 +523,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Invalid Spotify playlist URL' }, { status: 400 });
       }
 
-      const apiData = await fetchSpotifyApiTracks(targetUrl);
+      const credCheck = parseCustomSpotifyCredentials(body.spotifyClientId, body.spotifyClientSecret);
+      if (!credCheck.ok) {
+        return NextResponse.json({ error: credCheck.error }, { status: 400 });
+      }
+
+      const apiData = await fetchSpotifyApiTracks(targetUrl, credCheck.credentials);
       const { name, tracks } = apiData || await scrapeSpotifyTracks(targetUrl);
       return NextResponse.json({
         playlist: {
           name,
           tracks,
+          source: apiData ? 'api' : 'embed',
         },
       });
     }
@@ -534,7 +567,7 @@ export async function POST(req: NextRequest) {
         }));
       }
 
-      const settingsValidation = SpotifyInputSchema.pick({ outputFormat: true, quality: true }).safeParse({
+      const settingsValidation = SpotifySettingsSchema.safeParse({
         outputFormat: body.format || body.outputFormat || 'mp3',
         quality: body.quality || '320'
       });
@@ -562,8 +595,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: validation.error.format() }, { status: 400 });
     }
 
-    const { playlistUrl, outputFormat, quality } = validation.data;
-    const apiData = await fetchSpotifyApiTracks(playlistUrl);
+    const { playlistUrl, outputFormat, quality, spotifyClientId, spotifyClientSecret } = validation.data;
+    const credCheck = parseCustomSpotifyCredentials(spotifyClientId, spotifyClientSecret);
+    const apiData = await fetchSpotifyApiTracks(playlistUrl, credCheck.ok ? credCheck.credentials : null);
     const scraped = apiData || await scrapeSpotifyTracks(playlistUrl);
     if (scraped.tracks.length === 0) {
       return NextResponse.json({ error: 'No tracks found in standard Spotify embed layer' }, { status: 400 });
@@ -583,6 +617,9 @@ export async function POST(req: NextRequest) {
     });
 
   } catch (error: unknown) {
+    if (error instanceof SpotifyCredentialError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     const { error: msg, status } = sanitizeError(error, 'POST /api/spotify-convert');
     return NextResponse.json({ error: msg }, { status });
   }

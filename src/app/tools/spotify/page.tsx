@@ -25,6 +25,8 @@ export default function SpotifyConverter() {
   const shouldReduceMotion = useReducedMotion();
   const urlInputId = useId();
   const urlErrorId = useId();
+  const clientIdInputId = useId();
+  const clientSecretInputId = useId();
 
   const [url, setUrl] = useState(() => jobState?.url ?? '');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -33,6 +35,10 @@ export default function SpotifyConverter() {
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<string>>(() => new Set(jobState?.options?.selectedTrackIds ?? []));
   const [format, setFormat] = useState<string>(() => jobState?.options?.format ?? 'mp3');
   const [quality, setQuality] = useState<string>(() => jobState?.options?.quality ?? '128');
+  const [spotifyClientId, setSpotifyClientId] = useState<string>(() => jobState?.options?.spotifyClientId ?? '');
+  const [spotifyClientSecret, setSpotifyClientSecret] = useState<string>(() => jobState?.options?.spotifyClientSecret ?? '');
+  const [showClientSecret, setShowClientSecret] = useState<boolean>(false);
+  const [extractionSource, setExtractionSource] = useState<'api' | 'embed' | null>(() => jobState?.options?.extractionSource ?? null);
 
   // Derived state from context
   const status = jobState?.status === 'processing' ? 'PROCESSING' : jobState?.status === 'complete' ? 'COMPLETE' : jobState?.status === 'error' ? 'ERROR' : 'IDLE';
@@ -45,10 +51,19 @@ export default function SpotifyConverter() {
     if (!processing) {
       updateJob({
         url,
-        options: { playlistName, tracks, selectedTrackIds: Array.from(selectedTrackIds), format, quality },
+        options: {
+          playlistName,
+          tracks,
+          selectedTrackIds: Array.from(selectedTrackIds),
+          format,
+          quality,
+          spotifyClientId,
+          spotifyClientSecret,
+          extractionSource,
+        },
       });
     }
-  }, [url, playlistName, tracks, selectedTrackIds, format, quality, processing, updateJob]);
+  }, [url, playlistName, tracks, selectedTrackIds, format, quality, spotifyClientId, spotifyClientSecret, extractionSource, processing, updateJob]);
 
   // Sync tracks back from context (for status updates)
   useEffect(() => {
@@ -76,24 +91,50 @@ export default function SpotifyConverter() {
       return;
     }
 
+    const trimmedClientId = spotifyClientId.trim();
+    const trimmedClientSecret = spotifyClientSecret.trim();
+    if (Boolean(trimmedClientId) !== Boolean(trimmedClientSecret)) {
+      setUrlError('Enter both Spotify Client ID and Client Secret, or leave both blank for free embed mode');
+      return;
+    }
+
     setUrlError(null);
     updateJob({ statusText: 'EXTRACTING PLAYLIST...', status: 'processing' });
     try {
+      const extractPayload: Record<string, string> = { url };
+      if (trimmedClientId && trimmedClientSecret) {
+        extractPayload.spotifyClientId = trimmedClientId;
+        extractPayload.spotifyClientSecret = trimmedClientSecret;
+      }
+
       const res = await authenticatedFetch(`${process.env.NEXT_PUBLIC_API_BASE_URL ?? ''}/api/spotify-convert?action=extract`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify(extractPayload),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Failed to extract');
-      const { name, tracks: fetchedTracks } = json.playlist;
+      const { name, tracks: fetchedTracks, source } = json.playlist;
+      const nextSource = source === 'api' || source === 'embed' ? source : null;
       setPlaylistName(name);
+      setExtractionSource(nextSource);
       const initialTracks: Track[] = fetchedTracks.map((t: any) => ({ id: t.id, name: t.name, status: 'pending' as JobStatus }));
       setTracks(initialTracks);
       setSelectedTrackIds(new Set(initialTracks.map(t => t.id)));
-      updateJob({ status: 'idle', statusText: `${initialTracks.length} TRACKS FOUND`, options: { playlistName: name, tracks: initialTracks, selectedTrackIds: initialTracks.map(t => t.id) } });
+      updateJob({
+        status: 'idle',
+        statusText: `${initialTracks.length} TRACKS FOUND`,
+        options: {
+          playlistName: name,
+          tracks: initialTracks,
+          selectedTrackIds: initialTracks.map(t => t.id),
+          spotifyClientId,
+          spotifyClientSecret,
+          extractionSource: nextSource,
+        },
+      });
     } catch (err: any) {
       setUrlError(err.message);
       updateJob({ status: 'error', statusText: 'EXTRACTION FAILED' });
@@ -200,7 +241,14 @@ export default function SpotifyConverter() {
     setPlaylistName('');
     setTracks([]);
     setSelectedTrackIds(new Set());
+    setExtractionSource(null);
     clearJob();
+  };
+
+  const handleClearApiKeys = () => {
+    setSpotifyClientId('');
+    setSpotifyClientSecret('');
+    setShowClientSecret(false);
   };
 
 
@@ -365,9 +413,20 @@ export default function SpotifyConverter() {
                   style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '16px', border: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)', overflow: 'hidden' }}
                 >
                   <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-main)', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', overflowWrap: 'anywhere' }}>{playlistName}</span>
-                  <span className="mono-data" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}
-                  </span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span className="mono-data" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}
+                    </span>
+                    {extractionSource && (
+                      <span
+                        data-testid="extraction-source-badge"
+                        className="tiny-label"
+                        style={{ color: extractionSource === 'api' ? 'var(--accent)' : 'var(--text-muted)' }}
+                      >
+                        {extractionSource === 'api' ? 'SOURCE: SPOTIFY WEB API' : 'SOURCE: PUBLIC EMBED (MAX 100)'}
+                      </span>
+                    )}
+                  </div>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -594,6 +653,140 @@ export default function SpotifyConverter() {
                   })}
                 </div>
               )}
+            </div>
+
+            {/* OPTIONAL SPOTIFY API KEYS */}
+            <div className="form-group">
+              <div className="form-header" style={{ marginBottom: '8px' }}>
+                <span className="tiny-label">SPOTIFY API KEYS</span>
+                <span
+                  className="mono-data"
+                  style={{ color: (spotifyClientId.trim() && spotifyClientSecret.trim()) ? 'var(--accent)' : undefined }}
+                >
+                  {(spotifyClientId.trim() && spotifyClientSecret.trim()) ? 'CUSTOM ACTIVE' : 'OPTIONAL'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <label htmlFor={clientIdInputId} className="sr-only">
+                  Spotify Client ID (Optional)
+                </label>
+                <input
+                  id={clientIdInputId}
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={spotifyClientId}
+                  onChange={e => setSpotifyClientId(e.target.value)}
+                  placeholder="CLIENT ID (OPTIONAL)"
+                  aria-label="Spotify Client ID (Optional)"
+                  data-testid="spotify-client-id-input"
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px',
+                    minHeight: '36px',
+                    borderRadius: '4px',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    background: 'rgba(15, 15, 18, 0.65)',
+                    color: 'var(--text-main)',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '0.6875rem',
+                  }}
+                />
+
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'stretch' }}>
+                  <label htmlFor={clientSecretInputId} className="sr-only">
+                    Spotify Client Secret (Optional)
+                  </label>
+                  <input
+                    id={clientSecretInputId}
+                    type={showClientSecret ? 'text' : 'password'}
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={spotifyClientSecret}
+                    onChange={e => setSpotifyClientSecret(e.target.value)}
+                    placeholder="CLIENT SECRET (OPTIONAL)"
+                    aria-label="Spotify Client Secret (Optional)"
+                    data-testid="spotify-client-secret-input"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      padding: '8px 10px',
+                      minHeight: '36px',
+                      borderRadius: '4px',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      background: 'rgba(15, 15, 18, 0.65)',
+                      color: 'var(--text-main)',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '0.6875rem',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowClientSecret(prev => !prev)}
+                    data-testid="toggle-client-secret-visibility"
+                    aria-label={showClientSecret ? 'Hide Spotify Client Secret' : 'Show Spotify Client Secret'}
+                    style={{
+                      padding: '0 10px',
+                      minHeight: '36px',
+                      borderRadius: '4px',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      background: 'rgba(15, 15, 18, 0.65)',
+                      color: 'var(--text-muted)',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '0.625rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {showClientSecret ? 'HIDE' : 'SHOW'}
+                  </button>
+                </div>
+
+                {(spotifyClientId || spotifyClientSecret) && (
+                  <button
+                    type="button"
+                    onClick={handleClearApiKeys}
+                    data-testid="clear-spotify-keys"
+                    className="mono-data"
+                    style={{
+                      alignSelf: 'flex-end',
+                      background: 'none',
+                      border: 'none',
+                      padding: '2px 0',
+                      color: 'var(--text-muted)',
+                      fontSize: '0.625rem',
+                      cursor: 'pointer',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    [ CLEAR KEYS ]
+                  </button>
+                )}
+              </div>
+
+              <p
+                data-testid="spotify-api-key-note"
+                style={{
+                  margin: '8px 0 0',
+                  padding: '10px 12px',
+                  borderRadius: '4px',
+                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'rgba(15, 15, 18, 0.45)',
+                  fontSize: '0.625rem',
+                  fontFamily: 'var(--font-mono)',
+                  color: 'var(--text-muted)',
+                  lineHeight: 1.5,
+                  letterSpacing: '0.03em',
+                }}
+              >
+                OPTIONAL — LEAVE BLANK TO USE FREE PUBLIC EMBED EXTRACTION. DRAWBACK WITHOUT KEYS: SPOTIFY EMBEDS ARE CAPPED AT THE FIRST 100 TRACKS PER PLAYLIST, LACK PAGINATION, AND MAY HIT SHARED-IP RATE LIMITS OR MISSING METADATA. ADD YOUR OWN CLIENT ID &amp; SECRET FROM DEVELOPER.SPOTIFY.COM FOR FULL PLAYLISTS.
+              </p>
             </div>
 
             {/* Payload summary */}

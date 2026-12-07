@@ -153,4 +153,103 @@ describe('/api/spotify-convert POST', () => {
 
     vi.unstubAllGlobals();
   });
+
+  test('action=extract uses user-supplied Spotify API keys for paginated Web API extraction', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ access_token: 'custom-user-token' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ name: 'Full API Playlist' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            { track: { id: 'sp-1', name: 'Song One', artists: [{ name: 'Artist A' }] } },
+          ],
+          next: 'https://api.spotify.com/v1/playlists/pl123/tracks?offset=100&limit=100',
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            { track: { id: 'sp-101', name: 'Song 101', artists: [{ name: 'Artist B' }] } },
+          ],
+          next: null,
+        }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const req = {
+      url: 'http://localhost:3000/api/spotify-convert?action=extract',
+      json: async () => ({
+        url: 'https://open.spotify.com/playlist/pl123',
+        spotifyClientId: 'user_client_id_1234',
+        spotifyClientSecret: 'user_client_secret_5678',
+      }),
+      headers: new Headers({ authorization: 'Bearer user_test' }),
+    } as any as NextRequest;
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.playlist.name).toBe('Full API Playlist');
+    expect(json.playlist.source).toBe('api');
+    expect(json.playlist.tracks).toEqual([
+      { id: 'sp-1', name: 'Artist A - Song One' },
+      { id: 'sp-101', name: 'Artist B - Song 101' },
+    ]);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://accounts.spotify.com/api/token',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    vi.unstubAllGlobals();
+  });
+
+  test('action=extract returns 400 when user-supplied Spotify API keys are rejected', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'invalid_client' }),
+    }));
+
+    const req = {
+      url: 'http://localhost:3000/api/spotify-convert?action=extract',
+      json: async () => ({
+        url: 'https://open.spotify.com/playlist/pl123',
+        spotifyClientId: 'bad_client_id_1234',
+        spotifyClientSecret: 'bad_client_secret_5678',
+      }),
+      headers: new Headers({ authorization: 'Bearer user_test' }),
+    } as any as NextRequest;
+
+    const res = await POST(req);
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.error).toMatch(/Invalid Spotify Client ID or Client Secret/i);
+
+    vi.unstubAllGlobals();
+  });
+
+  test('action=extract returns 400 when only Client ID is supplied without Client Secret', async () => {
+    const req = {
+      url: 'http://localhost:3000/api/spotify-convert?action=extract',
+      json: async () => ({
+        url: 'https://open.spotify.com/playlist/pl123',
+        spotifyClientId: 'only_client_id_1234',
+      }),
+      headers: new Headers({ authorization: 'Bearer user_test' }),
+    } as any as NextRequest;
+
+    const res = await POST(req);
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.error).toMatch(/Both Spotify Client ID and Client Secret are required/i);
+  });
 });

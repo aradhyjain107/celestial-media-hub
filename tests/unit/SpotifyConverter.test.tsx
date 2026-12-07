@@ -177,4 +177,77 @@ describe('Spotify Converter Component', () => {
       expect(screen.getByTestId('progress-fill')).toHaveAttribute('value', '100');
     });
   });
+
+  test('Renders optional Spotify API key fields and fallback drawback note, and extracts without keys', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ playlist: { name: 'Embed List', tracks: [{ id: 't1', name: 'One' }], source: 'embed' } }),
+    });
+
+    render(<GlobalJobProvider><SpotifyConverter /></GlobalJobProvider>);
+    expect(screen.getByTestId('spotify-client-id-input')).toBeInTheDocument();
+    expect(screen.getByTestId('spotify-client-secret-input')).toHaveAttribute('type', 'password');
+    const note = screen.getByTestId('spotify-api-key-note');
+    expect(note).toBeInTheDocument();
+    expect(note.textContent).toMatch(/100 TRACKS/i);
+
+    fireEvent.change(screen.getByTestId('url-input'), { target: { value: 'https://open.spotify.com/playlist/abc' } });
+    fireEvent.click(screen.getByTestId('extract-btn'));
+
+    await waitFor(() => {
+      const extractCall = mockFetch.mock.calls.find(([u]) => String(u).includes('action=extract'));
+      expect(extractCall).toBeDefined();
+      const sentBody = JSON.parse(String((extractCall?.[1] as any)?.body || '{}'));
+      expect(sentBody).toEqual({ url: 'https://open.spotify.com/playlist/abc' });
+      expect(screen.getByTestId('extraction-source-badge')).toHaveTextContent(/PUBLIC EMBED/i);
+    });
+  });
+
+  test('Shows validation error when only Client ID is entered without Client Secret', async () => {
+    render(<GlobalJobProvider><SpotifyConverter /></GlobalJobProvider>);
+    fireEvent.change(screen.getByTestId('url-input'), { target: { value: 'https://open.spotify.com/playlist/abc' } });
+    fireEvent.change(screen.getByTestId('spotify-client-id-input'), { target: { value: 'my_client_id_1234' } });
+    fireEvent.click(screen.getByTestId('extract-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('url-error')).toHaveTextContent(/Both Spotify Client ID and Client Secret/i);
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test('Forwards optional Spotify API keys when provided, toggles secret visibility, and clears keys', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ playlist: { name: 'API List', tracks: [{ id: 't1', name: 'One' }], source: 'api' } }),
+    });
+
+    render(<GlobalJobProvider><SpotifyConverter /></GlobalJobProvider>);
+    const idInput = screen.getByTestId('spotify-client-id-input') as HTMLInputElement;
+    const secretInput = screen.getByTestId('spotify-client-secret-input') as HTMLInputElement;
+
+    fireEvent.change(screen.getByTestId('url-input'), { target: { value: 'https://open.spotify.com/playlist/abc' } });
+    fireEvent.change(idInput, { target: { value: 'my_client_id_1234' } });
+    fireEvent.change(secretInput, { target: { value: 'my_client_secret_5678' } });
+
+    fireEvent.click(screen.getByTestId('toggle-client-secret-visibility'));
+    expect(secretInput).toHaveAttribute('type', 'text');
+
+    fireEvent.click(screen.getByTestId('extract-btn'));
+
+    await waitFor(() => {
+      const extractCall = mockFetch.mock.calls.find(([u]) => String(u).includes('action=extract'));
+      expect(extractCall).toBeDefined();
+      const sentBody = JSON.parse(String((extractCall?.[1] as any)?.body || '{}'));
+      expect(sentBody).toEqual({
+        url: 'https://open.spotify.com/playlist/abc',
+        spotifyClientId: 'my_client_id_1234',
+        spotifyClientSecret: 'my_client_secret_5678',
+      });
+      expect(screen.getByTestId('extraction-source-badge')).toHaveTextContent(/SPOTIFY WEB API/i);
+    });
+
+    fireEvent.click(screen.getByTestId('clear-spotify-keys'));
+    expect(idInput.value).toBe('');
+    expect(secretInput.value).toBe('');
+  });
 });
