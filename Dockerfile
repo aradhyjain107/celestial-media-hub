@@ -27,6 +27,7 @@ WORKDIR /app
 
 # Install dependencies first for layer caching
 COPY package.json package-lock.json ./
+COPY bin ./bin
 RUN npm ci
 
 # Copy application source

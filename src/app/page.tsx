@@ -82,6 +82,67 @@ export default function Dashboard() {
           
           <SpeedRecommendationMeter />
           <DashboardGrid tools={tools} />
+
+          <section
+            aria-label="Developer platform and API resources"
+            style={{ padding: '0 24px 24px' }}
+          >
+            <div
+              className="glass-panel"
+              style={{
+                padding: '20px 24px',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '4px',
+                background: 'rgba(14, 14, 18, 0.72)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '12px 24px',
+                  marginBottom: '12px',
+                }}
+              >
+                <div>
+                  <span className="tiny-label" style={{ color: 'var(--accent)', display: 'block', marginBottom: '4px' }}>
+                    DEVELOPER &amp; AGENT PLATFORM // OPENAPI 3.1 + MCP + CLI
+                  </span>
+                  <h2 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
+                    Celestial Media Hub — FFmpeg Media Studio, Universal Media Converter &amp; Public API
+                  </h2>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                  <a href="/developers" className="tiny-label" style={{ color: 'var(--accent)', textDecoration: 'none', border: '1px solid rgba(255,90,0,0.4)', padding: '6px 12px', borderRadius: '4px' }}>
+                    DEVELOPER PORTAL &rarr;
+                  </a>
+                  <a href="/docs" className="tiny-label" style={{ color: 'var(--text-primary)', textDecoration: 'none', border: '1px solid var(--border-subtle)', padding: '6px 12px', borderRadius: '4px' }}>
+                    API DOCS &rarr;
+                  </a>
+                  <a href="/openapi.json" className="tiny-label" style={{ color: 'var(--text-secondary)', textDecoration: 'none', border: '1px solid var(--border-subtle)', padding: '6px 12px', borderRadius: '4px' }}>
+                    OPENAPI 3.1 &rarr;
+                  </a>
+                  <a href="/mcp" className="tiny-label" style={{ color: 'var(--text-secondary)', textDecoration: 'none', border: '1px solid var(--border-subtle)', padding: '6px 12px', borderRadius: '4px' }}>
+                    MCP SERVER &rarr;
+                  </a>
+                  <a href="/cli" className="tiny-label" style={{ color: 'var(--text-secondary)', textDecoration: 'none', border: '1px solid var(--border-subtle)', padding: '6px 12px', borderRadius: '4px' }}>
+                    CLI TOOL &rarr;
+                  </a>
+                </div>
+              </div>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', lineHeight: 1.6, margin: 0 }}>
+                Explore our FFmpeg media studio, universal media converter, HEVC video compressor, lossless video muter,
+                and precision audio trimmer programmatically via{' '}
+                <a href="/api/v1/tools" style={{ color: 'var(--accent)' }}>/api/v1/tools</a>,{' '}
+                <a href="/.well-known/api-catalog" style={{ color: 'var(--accent)' }}>RFC 9727 API catalog</a>, or{' '}
+                <a href="https://github.com/aradhyjain107" style={{ color: 'var(--accent)' }}>github.com/aradhyjain107</a>{' '}
+                (<a href={identity.repoUrl} style={{ color: 'var(--text-primary)' }}>source repository</a>).
+              </p>
+            </div>
+          </section>
+
           <SupportDonateFooter />
           <StudioFooterLinks />
         </div>

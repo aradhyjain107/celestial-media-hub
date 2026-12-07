@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { problemJsonResponse } from '../../../lib/agent/problemDetails';
 
 const TOOL_ROUTES = [
   '/tools/hevc',
@@ -43,6 +44,31 @@ export async function GET() {
       // Never cache the health endpoint
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       'X-Celestial-Health': overallStatus,
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
     },
   });
 }
+
+function methodNotAllowed() {
+  return problemJsonResponse(
+    {
+      status: 405,
+      code: 'method_not_allowed',
+      title: 'Method Not Allowed',
+      detail: 'Only GET, HEAD, and OPTIONS are supported on /api/health.',
+      resolution: 'Send a GET request to /api/health to read live service health.',
+      instance: '/api/health',
+    },
+    {
+      Allow: 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    }
+  );
+}
+
+export const POST = methodNotAllowed;
+export const PUT = methodNotAllowed;
+export const PATCH = methodNotAllowed;
+export const DELETE = methodNotAllowed;

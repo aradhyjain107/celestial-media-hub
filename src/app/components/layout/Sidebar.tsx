@@ -207,12 +207,19 @@ export function Sidebar() {
           className="grid-line-top"
           style={{
             display: 'flex',
+            flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: '8px',
+            gap: '6px 10px',
             padding: '10px 16px',
           }}
         >
+          <Link href="/docs" className="tiny-label" style={{ color: 'var(--accent)', textDecoration: 'none' }}>
+            DOCS
+          </Link>
+          <Link href="/developers" className="tiny-label" style={{ color: 'var(--text-muted)', textDecoration: 'none' }}>
+            DEVS
+          </Link>
           <Link href="/about" className="tiny-label" style={{ color: 'var(--text-muted)', textDecoration: 'none' }}>
             ABOUT
           </Link>

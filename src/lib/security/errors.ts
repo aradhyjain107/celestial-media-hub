@@ -5,6 +5,8 @@
  * paths to HTTP clients. Log full details server-side only.
  */
 
+import { buildProblemDetails, ProblemCode } from '../agent/problemDetails';
+
 /** Generic messages returned to clients for each HTTP status bucket. */
 const CLIENT_MESSAGES: Record<number, string> = {
   400: 'Bad request. Please check your input and try again.',
@@ -15,20 +17,60 @@ const CLIENT_MESSAGES: Record<number, string> = {
   500: 'An internal server error occurred. Please try again later.',
 };
 
+const STATUS_PROBLEM_META: Record<
+  number,
+  { code: ProblemCode; title: string; resolution: string }
+> = {
+  400: {
+    code: 'invalid_parameter',
+    title: 'Bad Request',
+    resolution: 'Validate request parameters against GET /openapi.json and retry.',
+  },
+  401: {
+    code: 'unauthorized',
+    title: 'Unauthorized',
+    resolution: 'Obtain a session JWT via GET /api/auth/session and send Authorization: Bearer <token>.',
+  },
+  403: {
+    code: 'forbidden',
+    title: 'Forbidden',
+    resolution: 'Use the same session token that created the job or send same-origin requests.',
+  },
+  404: {
+    code: 'api_route_not_found',
+    title: 'Not Found',
+    resolution: 'Verify the requested resource or endpoint against GET /openapi.json.',
+  },
+  429: {
+    code: 'rate_limit_exceeded',
+    title: 'Too Many Requests',
+    resolution: 'Honor the Retry-After response header before retrying.',
+  },
+  500: {
+    code: 'internal_error',
+    title: 'Internal Server Error',
+    resolution: 'Retry the request shortly or check GET /api/health for service status.',
+  },
+};
+
 /**
  * Logs the full error server-side and returns a sanitized, client-safe
- * error message. Use this in every API route catch block.
- *
- * @param err     The caught error (any type).
- * @param context A short label for server-side logging, e.g. 'POST /api/convert'.
- * @param status  HTTP status code to return (defaults to 500).
- * @returns       An object with a sanitized `error` string and the `status` code.
+ * error message alongside RFC 9457 Problem Details fields.
  */
 export function sanitizeError(
   err: unknown,
   context: string,
   status: number = 500
-): { error: string; status: number } {
+): {
+  error: string;
+  status: number;
+  code: ProblemCode;
+  title: string;
+  detail: string;
+  resolution: string;
+  type: string;
+  documentation_url: string;
+} {
   // Log full details server-side (never reaches the client)
   if (process.env.NODE_ENV !== 'test') {
     console.error(`[${context}] Error (${status}):`, err);
@@ -36,7 +78,28 @@ export function sanitizeError(
 
   // eslint-disable-next-line security/detect-object-injection
   const message = CLIENT_MESSAGES[status] ?? CLIENT_MESSAGES[500];
-  return { error: message, status };
+  // eslint-disable-next-line security/detect-object-injection
+  const meta = STATUS_PROBLEM_META[status] ?? STATUS_PROBLEM_META[500];
+  const problem = buildProblemDetails({
+    status,
+    code: meta.code,
+    title: meta.title,
+    detail: message,
+    resolution: meta.resolution,
+    instance: context,
+    error: message,
+  });
+
+  return {
+    error: message,
+    status,
+    code: problem.code,
+    title: problem.title,
+    detail: problem.detail,
+    resolution: problem.resolution,
+    type: problem.type,
+    documentation_url: problem.documentation_url,
+  };
 }
 
 const KNOWN_SAFE_SSE_MESSAGES: ReadonlyMap<string, string> = new Map([

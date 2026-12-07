@@ -9,6 +9,9 @@
     "url": "https://github.com/aradhyjain107/celestial-media-hub.git"
   },
   "private": true,
+  "bin": {
+    "celestial-media-hub": "./bin/celestial-media-hub.mjs"
+  },
   "scripts": {
     "dev": "node scripts/run-next.mjs dev",
     "build": "node scripts/run-next.mjs build",

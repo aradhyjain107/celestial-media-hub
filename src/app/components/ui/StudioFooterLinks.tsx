@@ -3,6 +3,9 @@ import React from 'react';
 
 const FOOTER_LINKS = [
   { href: '/', label: 'Studio Dashboard' },
+  { href: '/developers', label: 'Developers' },
+  { href: '/docs', label: 'API Docs' },
+  { href: '/cli', label: 'CLI' },
   { href: '/about', label: 'About' },
   { href: '/contact', label: 'Contact' },
   { href: '/privacy', label: 'Privacy Policy' },
@@ -55,6 +58,28 @@ export function StudioFooterLinks({
             {item.label}
           </Link>
         ))}
+        <a
+          href="/openapi.json"
+          className="tiny-label"
+          style={{
+            color: 'var(--text-secondary, #9CA3AF)',
+            textDecoration: 'none',
+            fontWeight: 600,
+          }}
+        >
+          openapi.json
+        </a>
+        <a
+          href="/mcp"
+          className="tiny-label"
+          style={{
+            color: 'var(--text-secondary, #9CA3AF)',
+            textDecoration: 'none',
+            fontWeight: 600,
+          }}
+        >
+          mcp
+        </a>
         <a
           href="/llms.txt"
           className="tiny-label"

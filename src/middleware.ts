@@ -9,6 +9,7 @@ import {
   prefersMarkdown,
   renderNotFoundMarkdown,
 } from './lib/agent/siteContent';
+import { problemJsonResponse } from './lib/agent/problemDetails';
 
 export const config = {
   matcher: [
@@ -17,11 +18,16 @@ export const config = {
   ],
 };
 
-// Public endpoints that bypass global auth (e.g. health check endpoints)
+// Public read-only endpoints that bypass global auth and cross-site Fetch Metadata walls
 const PUBLIC_API_ROUTES = new Set<string>([
+  '/api',
   '/api/health',
   '/api/system/hardware',
+  '/api/v1/tools',
 ]);
+
+const HOMEPAGE_DISCOVERY_LINK_HEADER =
+  '</.well-known/api-catalog>; rel="api-catalog", </openapi.json>; rel="service-desc"; type="application/vnd.oai.openapi+json", </docs>; rel="service-doc", </llms.txt>; rel="describedby"';
 
 /**
  * Extracts the best available client identifier for rate limiting.
@@ -57,13 +63,17 @@ function handleAgentContentNegotiation(req: NextRequest): NextResponse {
   if ((req.method === 'GET' || req.method === 'HEAD') && prefersMarkdown(acceptHeader)) {
     const markdown = getPageMarkdown(normalizedPath);
     if (markdown) {
+      const headers: Record<string, string> = {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Vary': 'Accept',
+        'Cache-Control': 'public, max-age=0, must-revalidate',
+      };
+      if (normalizedPath === '/') {
+        headers['Link'] = HOMEPAGE_DISCOVERY_LINK_HEADER;
+      }
       return new NextResponse(req.method === 'HEAD' ? null : markdown, {
         status: 200,
-        headers: {
-          'Content-Type': 'text/markdown; charset=utf-8',
-          'Vary': 'Accept',
-          'Cache-Control': 'public, max-age=0, must-revalidate',
-        },
+        headers,
       });
     }
 
@@ -83,6 +93,9 @@ function handleAgentContentNegotiation(req: NextRequest): NextResponse {
   }
 
   const res = NextResponse.next();
+  if (normalizedPath === '/') {
+    res.headers.set('Link', HOMEPAGE_DISCOVERY_LINK_HEADER);
+  }
   const existingVary = res.headers.get('Vary');
   if (!existingVary) {
     res.headers.set('Vary', 'Accept');
@@ -133,6 +146,46 @@ export function middleware(req: NextRequest) {
     return handleAgentContentNegotiation(req);
   }
 
+  const clientIp = getClientIp(req);
+
+  // Public read-only API discovery & telemetry routes (CORS-open, 120 req/min)
+  if (PUBLIC_API_ROUTES.has(pathname)) {
+    if (req.method === 'OPTIONS') {
+      return new NextResponse(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Accept',
+          'Access-Control-Max-Age': '86400',
+          'Vary': 'Origin, Accept',
+        },
+      });
+    }
+    const pubLimit = checkRateLimit(`${clientIp}:public`, { limit: 120, windowMs: 60_000 });
+    if (!pubLimit.allowed) {
+      return problemJsonResponse(
+        {
+          status: 429,
+          code: 'rate_limit_exceeded',
+          title: 'Too Many Requests',
+          error: 'Too Many Requests',
+          detail: `Public API rate limit exceeded. Please wait ${pubLimit.retryAfter ?? 60} second(s) before retrying.`,
+          resolution: 'Honor the Retry-After header before retrying.',
+          instance: pathname,
+        },
+        {
+          'Retry-After': String(pubLimit.retryAfter ?? 60),
+          'Access-Control-Allow-Origin': '*',
+        }
+      );
+    }
+    const publicRes = NextResponse.next();
+    publicRes.headers.set('Access-Control-Allow-Origin', '*');
+    publicRes.headers.set('Vary', 'Origin, Accept, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
+    return publicRes;
+  }
+
   // ── CORS & Preflight (OPTIONS) ─────────────────────────────────────────
   const origin = req.headers.get('origin');
   const configuredOrigin = (
@@ -145,7 +198,15 @@ export function middleware(req: NextRequest) {
   if (req.method === 'OPTIONS') {
     // If request has an Origin header that doesn't match allowed origin, reject CORS preflight (403)
     if (origin && origin !== allowedOrigin) {
-      return NextResponse.json({ error: 'CORS policy violation: Origin not allowed' }, { status: 403 });
+      return problemJsonResponse({
+        status: 403,
+        code: 'cors_origin_forbidden',
+        title: 'CORS policy violation: Origin not allowed',
+        error: 'CORS policy violation: Origin not allowed',
+        detail: 'The request Origin header is not permitted for protected media processing endpoints.',
+        resolution: 'Send requests from the same origin or call public endpoints (/api, /api/v1/tools, /api/health, /mcp).',
+        instance: pathname,
+      });
     }
 
     return new NextResponse(null, {
@@ -176,28 +237,18 @@ export function middleware(req: NextRequest) {
     !(origin && origin === allowedOrigin) &&
     !isSafeCrossSiteNavigation
   ) {
-    const forbidden = NextResponse.json(
-      { error: 'Forbidden cross-site API request' },
-      { status: 403 }
+    return problemJsonResponse(
+      {
+        status: 403,
+        code: 'cross_site_request_forbidden',
+        title: 'Forbidden cross-site API request',
+        error: 'Forbidden cross-site API request',
+        detail: 'Cross-site requests to protected media processing endpoints are blocked by Fetch Metadata policy.',
+        resolution: 'Issue requests from the same origin or use public read-only endpoints (/api/v1/tools, /openapi.json, /mcp).',
+        instance: pathname,
+      },
+      { Vary: 'Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site' }
     );
-    forbidden.headers.set('Vary', 'Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
-    return forbidden;
-  }
-
-  const clientIp = getClientIp(req);
-
-  // Rate-limited public API routes (health & hardware telemetry)
-  if (PUBLIC_API_ROUTES.has(pathname)) {
-    const pubLimit = checkRateLimit(`${clientIp}:public`, { limit: 120, windowMs: 60_000 });
-    if (!pubLimit.allowed) {
-      return NextResponse.json(
-        { error: 'Too Many Requests' },
-        { status: 429, headers: { 'Retry-After': String(pubLimit.retryAfter ?? 60) } }
-      );
-    }
-    const publicRes = NextResponse.next();
-    publicRes.headers.set('Vary', 'Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
-    return publicRes;
   }
 
 
@@ -223,19 +274,21 @@ export function middleware(req: NextRequest) {
   const rateLimit = checkRateLimit(rateLimitKey, rateLimitConfig);
 
   if (!rateLimit.allowed) {
-    return NextResponse.json(
-      {
-        error: 'Too Many Requests',
-        message: `Rate limit exceeded. Please wait ${rateLimit.retryAfter} second(s) before retrying.`,
-      },
+    return problemJsonResponse(
       {
         status: 429,
-        headers: {
-          'Retry-After': String(rateLimit.retryAfter ?? 60),
-          'X-RateLimit-Limit': String(rateLimitConfig.limit),
-          'X-RateLimit-Remaining': '0',
-          'X-RateLimit-Reset': String(rateLimit.resetAt),
-        },
+        code: 'rate_limit_exceeded',
+        title: 'Too Many Requests',
+        error: 'Too Many Requests',
+        detail: `Rate limit exceeded. Please wait ${rateLimit.retryAfter} second(s) before retrying.`,
+        resolution: 'Wait for Retry-After seconds before retrying this endpoint.',
+        instance: pathname,
+      },
+      {
+        'Retry-After': String(rateLimit.retryAfter ?? 60),
+        'X-RateLimit-Limit': String(rateLimitConfig.limit),
+        'X-RateLimit-Remaining': '0',
+        'X-RateLimit-Reset': String(rateLimit.resetAt),
       }
     );
   }
@@ -258,13 +311,15 @@ export function middleware(req: NextRequest) {
   // ── Authentication (R1) ─────────────────────────────────────────────────
   const session = verifyAuth(req);
   if (!session) {
-    return NextResponse.json(
-      {
-        error: 'Unauthorized',
-        message: 'Authentication required to access Celestial Media Hub API endpoints.',
-      },
-      { status: 401 }
-    );
+    return problemJsonResponse({
+      status: 401,
+      code: 'unauthorized',
+      title: 'Unauthorized',
+      error: 'Unauthorized',
+      detail: 'Authentication required to access Celestial Media Hub API endpoints.',
+      resolution: 'Call GET /api/auth/session to obtain a scoped JWT, then send Authorization: Bearer <token>.',
+      instance: pathname,
+    });
   }
 
   // ── Inject verified identity headers ────────────────────────────────────

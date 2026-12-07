@@ -13,6 +13,21 @@ import { metadata as layoutMetadata } from '../../src/app/layout';
 import AboutPage, { metadata as aboutMetadata } from '../../src/app/about/page';
 import ContactPage, { metadata as contactMetadata } from '../../src/app/contact/page';
 import PrivacyPage, { metadata as privacyMetadata } from '../../src/app/privacy/page';
+import DocsPage, { metadata as docsMetadata } from '../../src/app/docs/page';
+import DevelopersPage, { metadata as developersMetadata } from '../../src/app/developers/page';
+import CliPage, { metadata as cliMetadata } from '../../src/app/cli/page';
+import { GET as apiIndexGET, POST as apiIndexPOST } from '../../src/app/api/route';
+import { GET as toolsGET, POST as toolsPOST } from '../../src/app/api/v1/tools/route';
+import { GET as notFoundApiGET } from '../../src/app/api/[...notFound]/route';
+import { POST as healthPOST } from '../../src/app/api/health/route';
+import { GET as openApiGET } from '../../src/app/openapi.json/route';
+import { GET as apiCatalogGET } from '../../src/app/.well-known/api-catalog/route';
+import { GET as serverJsonGET } from '../../src/app/server.json/route';
+import { GET as serverCardWellKnownGET } from '../../src/app/.well-known/mcp/server-card.json/route';
+import { GET as serverCardMcpGET } from '../../src/app/mcp/server-card/route';
+import { GET as aiCatalogGET } from '../../src/app/.well-known/ai-catalog.json/route';
+import { GET as mcpGET, POST as mcpPOST } from '../../src/app/mcp/route';
+import { execFileSync } from 'node:child_process';
 import { GlobalJobProvider } from '../../src/app/context/GlobalJobContext';
 import {
   buildHomepageStructuredData,
@@ -185,6 +200,12 @@ describe('Agent Readiness & Protocol Compliance Suite', () => {
       expect(container.querySelector('a[href="/contact"]')).not.toBeNull();
       expect(container.querySelector('a[href="/privacy"]')).not.toBeNull();
       expect(container.querySelector('a[href="/llms.txt"]')).not.toBeNull();
+      expect(container.querySelector('a[href="/docs"]')).not.toBeNull();
+      expect(container.querySelector('a[href="/developers"]')).not.toBeNull();
+      expect(container.querySelector('a[href="/openapi.json"]')).not.toBeNull();
+      expect(container.querySelector('a[href="/mcp"]')).not.toBeNull();
+      expect(container.querySelector('a[href="/cli"]')).not.toBeNull();
+      expect(container.querySelector('a[href="https://github.com/aradhyjain107"]')).not.toBeNull();
     });
   });
 
@@ -201,6 +222,215 @@ describe('Agent Readiness & Protocol Compliance Suite', () => {
       expect(textContent).not.toContain('`');
       expect(container.querySelector('#page-main-heading')).not.toBeNull();
       expect(container.querySelectorAll('code').length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('6. RFC 9457 JSON Error Responses & Public API Endpoints', () => {
+    test('GET /api returns discovery index and POST /api returns 405 Problem Details', async () => {
+      const getRes = await apiIndexGET();
+      expect(getRes.status).toBe(200);
+      const data = await getRes.json();
+      expect(data.openapi_url).toContain('/openapi.json');
+      expect(data.mcp_url).toContain('/mcp');
+
+      const postRes = await apiIndexPOST();
+      expect(postRes.status).toBe(405);
+      expect(postRes.headers.get('content-type')).toContain('application/problem+json');
+      const errJson = await postRes.json();
+      expect(errJson.code).toBe('method_not_allowed');
+      expect(errJson.resolution).toBeTruthy();
+    });
+
+    test('GET /api/v1/tools handles valid list, 400 invalid slug, and 404 unknown tool with RFC 9457', async () => {
+      const listRes = await toolsGET(new NextRequest('https://celestial-media-hub.onrender.com/api/v1/tools'));
+      expect(listRes.status).toBe(200);
+      const listJson = await listRes.json();
+      expect(listJson.count).toBe(6);
+
+      const badRes = await toolsGET(new NextRequest('https://celestial-media-hub.onrender.com/api/v1/tools?slug=INVALID$$'));
+      expect(badRes.status).toBe(400);
+      expect(badRes.headers.get('content-type')).toContain('application/problem+json');
+      const badJson = await badRes.json();
+      expect(badJson.code).toBe('invalid_parameter');
+      expect(badJson.resolution).toBeTruthy();
+
+      const missingRes = await toolsGET(new NextRequest('https://celestial-media-hub.onrender.com/api/v1/tools?slug=nonexistent'));
+      expect(missingRes.status).toBe(404);
+      expect(missingRes.headers.get('content-type')).toContain('application/problem+json');
+      const missingJson = await missingRes.json();
+      expect(missingJson.code).toBe('tool_not_found');
+      expect(missingJson.resolution).toBeTruthy();
+
+      const methodRes = await toolsPOST();
+      expect(methodRes.status).toBe(405);
+      expect(methodRes.headers.get('content-type')).toContain('application/problem+json');
+    });
+
+    test('POST /api/health returns 405 and unknown /api/* route returns 404 Problem Details', async () => {
+      const healthMethodRes = await healthPOST();
+      expect(healthMethodRes.status).toBe(405);
+      expect(healthMethodRes.headers.get('content-type')).toContain('application/problem+json');
+
+      const notFoundRes = await notFoundApiGET(new NextRequest('https://celestial-media-hub.onrender.com/api/unknown-missing-endpoint'));
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get('content-type')).toContain('application/problem+json');
+      const nfJson = await notFoundRes.json();
+      expect(nfJson.code).toBe('api_route_not_found');
+    });
+
+    test('middleware returns 401 RFC 9457 Problem Details on unauthenticated protected API call', async () => {
+      const req = new NextRequest('https://celestial-media-hub.onrender.com/api/convert', { method: 'POST' });
+      const res = middleware(req);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('content-type')).toContain('application/problem+json');
+      const json = await res.json();
+      expect(json.code).toBe('unauthorized');
+      expect(json.error).toBe('Unauthorized');
+      expect(json.resolution).toBeTruthy();
+    });
+  });
+
+  describe('7. OpenAPI 3.1.0, RFC 9727 API Catalog & MCP Manifests', () => {
+    test('GET /openapi.json returns self-describing OpenAPI 3.1.0 spec with unique operationIds', async () => {
+      const res = await openApiGET();
+      expect(res.status).toBe(200);
+      const spec = await res.json();
+      expect(spec.openapi).toBe('3.1.0');
+      expect(spec.components?.schemas?.ProblemDetails).toBeDefined();
+
+      const opIds = new Set<string>();
+      for (const pathItem of Object.values(spec.paths) as any[]) {
+        for (const op of Object.values(pathItem) as any[]) {
+          expect(typeof op.operationId).toBe('string');
+          expect(typeof op.description).toBe('string');
+          expect(opIds.has(op.operationId)).toBe(false);
+          opIds.add(op.operationId);
+        }
+      }
+      expect(opIds.size).toBeGreaterThanOrEqual(10);
+    });
+
+    test('GET /.well-known/api-catalog returns RFC 9727 linkset+json', async () => {
+      const res = await apiCatalogGET();
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('application/linkset+json');
+      expect(res.headers.get('link')).toContain('api-catalog');
+      const catalog = await res.json();
+      expect(Array.isArray(catalog.linkset)).toBe(true);
+      expect(JSON.stringify(catalog.linkset)).toContain('/openapi.json');
+      expect(JSON.stringify(catalog.linkset)).toContain('/docs');
+    });
+
+    test('MCP manifests (/server.json, server-card, ai-catalog.json) return valid JSON', async () => {
+      const [sRes, wkCardRes, mcpCardRes, aiCatRes] = await Promise.all([
+        serverJsonGET(),
+        serverCardWellKnownGET(),
+        serverCardMcpGET(),
+        aiCatalogGET(),
+      ]);
+      expect(sRes.status).toBe(200);
+      expect(wkCardRes.status).toBe(200);
+      expect(mcpCardRes.status).toBe(200);
+      expect(aiCatRes.status).toBe(200);
+
+      const sJson = await sRes.json();
+      const cardJson = await wkCardRes.json();
+      const aiJson = await aiCatRes.json();
+      expect(sJson.remotes?.[0]?.type).toBe('streamable-http');
+      expect(cardJson.remotes?.[0]?.url).toContain('/mcp');
+      expect(aiJson.entries?.[0]?.type).toBe('application/mcp-server-card+json');
+    });
+  });
+
+  describe('8. Streamable HTTP MCP Server (/mcp)', () => {
+    test('POST /mcp handles initialize, notifications/initialized, tools/list, and tools/call', async () => {
+      const initRes = await mcpPOST(
+        new NextRequest('https://celestial-media-hub.onrender.com/mcp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+          }),
+        })
+      );
+      expect(initRes.status).toBe(200);
+      const initJson = await initRes.json();
+      expect(initJson.result.protocolVersion).toBe('2025-06-18');
+      expect(initJson.result.capabilities.tools).toBeDefined();
+
+      const notifRes = await mcpPOST(
+        new NextRequest('https://celestial-media-hub.onrender.com/mcp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        })
+      );
+      expect(notifRes.status).toBe(202);
+
+      const listRes = await mcpPOST(
+        new NextRequest('https://celestial-media-hub.onrender.com/mcp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        })
+      );
+      const listJson = await listRes.json();
+      expect(listJson.result.tools).toHaveLength(6);
+
+      const callRes = await mcpPOST(
+        new NextRequest('https://celestial-media-hub.onrender.com/mcp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'celestial_estimate_compression', arguments: { mediaType: 'video', inputSizeMB: 100, crf: 28, codec: 'hevc' } },
+          }),
+        })
+      );
+      const callJson = await callRes.json();
+      expect(callJson.result.isError).toBe(false);
+      expect(callJson.result.structuredContent.estimatedSizeMB).toBeLessThan(100);
+    });
+
+    test('GET /mcp negotiates HTML, Markdown, and 405 JSON-RPC', async () => {
+      const htmlRes = await mcpGET(new NextRequest('https://celestial-media-hub.onrender.com/mcp', { headers: { accept: 'text/html' } }));
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get('content-type')).toContain('text/html');
+      expect(await htmlRes.text()).toContain('Celestial Media Hub MCP Server');
+
+      const mdRes = await mcpGET(new NextRequest('https://celestial-media-hub.onrender.com/mcp', { headers: { accept: 'text/markdown' } }));
+      expect(mdRes.status).toBe(200);
+      expect(mdRes.headers.get('content-type')).toContain('text/markdown');
+
+      const sseRes = await mcpGET(new NextRequest('https://celestial-media-hub.onrender.com/mcp', { headers: { accept: 'text/event-stream' } }));
+      expect(sseRes.status).toBe(405);
+    });
+  });
+
+  describe('9. Developer Portal (/developers), API Docs (/docs), and CLI (/cli + bin)', () => {
+    test.each([
+      { name: '/docs', Component: DocsPage, metadata: docsMetadata, expectedCanonical: '/docs' },
+      { name: '/developers', Component: DevelopersPage, metadata: developersMetadata, expectedCanonical: '/developers' },
+      { name: '/cli', Component: CliPage, metadata: cliMetadata, expectedCanonical: '/cli' },
+    ])('$name renders substantive documentation, #page-main-heading, and canonical metadata', ({ Component, metadata, expectedCanonical }) => {
+      expect(metadata.alternates?.canonical).toBe(expectedCanonical);
+      const { container } = render(<Component />);
+      const textContent = (container.textContent || '').replace(/\s+/g, ' ').trim();
+      expect(textContent.length).toBeGreaterThanOrEqual(500);
+      expect(container.querySelector('#page-main-heading')).not.toBeNull();
+    });
+
+    test('CLI binary runs --version and --help cleanly', () => {
+      const cliPath = path.join(process.cwd(), 'bin', 'celestial-media-hub.mjs');
+      const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' }).trim();
+      expect(versionOut).toBe('2.0.0');
+      const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
+      expect(helpOut).toContain('celestial-media-hub <command>');
     });
   });
 });
