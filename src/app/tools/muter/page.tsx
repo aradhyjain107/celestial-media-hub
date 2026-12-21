@@ -11,6 +11,12 @@ import { TooltipTop, TooltipBottom } from '../../components/ui/Tooltip';
 import { StatusBadge, JobStatus } from '../../components/ui/StatusBadge';
 import { MasterHeader } from '../../components/ui/MasterHeader';
 import { authenticatedFetch, appendAuthToken, useSessionToken } from '../../../lib/security/clientAuth';
+import { GoogleDriveImportBar } from '../../components/ui/GoogleDriveImportBar';
+import {
+  appendFilesAndGDriveToFormData,
+  checkClientGDriveLimits,
+  isGDriveVirtualFile,
+} from '../../../lib/utils/gdriveClient';
 
 
 type MuteMode = 'remove' | 'silence';
@@ -82,9 +88,15 @@ export default function VideoMuter() {
   const handleInitialize = async () => {
     if (files.length === 0 || processing) return;
 
+    const limitErr = checkClientGDriveLimits(files, 'videoRemux');
+    if (limitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
+      return;
+    }
+
     const formData = new FormData();
     formData.append('mode', mode);
-    files.forEach(f => formData.append('files', f));
+    appendFilesAndGDriveToFormData(formData, files);
 
     try {
       updateJob({
@@ -160,12 +172,17 @@ export default function VideoMuter() {
           />
 
           {!hasFiles ? (
-            <FileDropzone
-              onFilesSelected={handleFilesSelected}
-              multiple={true}
-              acceptedTypes={['.mov', '.mp4', '.mkv', '.webm']}
-              formatsListText="Drop video files to mute. Supports .MOV, .MP4, .MKV, .WebM — up to 20 files."
-            />
+            <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
+              <FileDropzone
+                onFilesSelected={handleFilesSelected}
+                multiple={true}
+                acceptedTypes={['.mov', '.mp4', '.mkv', '.webm']}
+                formatsListText="Drop video files to mute. Supports .MOV, .MP4, .MKV, .WebM — up to 20 files."
+              />
+              <div style={{ padding: '0 24px 20px' }}>
+                <GoogleDriveImportBar onImported={(vFile) => handleFilesSelected([vFile])} disabled={processing} />
+              </div>
+            </div>
           ) : (
             <div data-lenis-prevent style={{ display: 'flex', flexDirection: 'column', flex: 1, padding: '20px 24px 24px', gap: '16px', overflowY: 'auto' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -212,6 +229,23 @@ export default function VideoMuter() {
                         >
                           VIDEO
                         </span>
+                        {isGDriveVirtualFile(file) && (
+                          <span
+                            style={{
+                              fontSize: '9px',
+                              fontWeight: 700,
+                              padding: '2px 6px',
+                              borderRadius: '2px',
+                              border: '1px solid rgba(255, 90, 0, 0.5)',
+                              color: 'var(--accent)',
+                              background: 'rgba(255, 90, 0, 0.14)',
+                              letterSpacing: '0.06em',
+                              flexShrink: 0,
+                            }}
+                          >
+                            GDRIVE
+                          </span>
+                        )}
                         {(() => {
                           const { stem, ext } = splitFilename(file.name);
                           return (
@@ -273,13 +307,14 @@ export default function VideoMuter() {
               </div>
 
               {/* Add more files dropzone strip */}
-              <div style={{ marginTop: '8px' }}>
+              <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 <FileDropzone
                   onFilesSelected={handleFilesSelected}
                   multiple={true}
                   acceptedTypes={['.mov', '.mp4', '.mkv', '.webm']}
                   formatsListText="+ Add more video files to mute batch"
                 />
+                <GoogleDriveImportBar compact onImported={(vFile) => handleFilesSelected([vFile])} disabled={processing} />
               </div>
             </div>
           )}

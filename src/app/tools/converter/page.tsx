@@ -14,6 +14,12 @@ import { HardwareBadge } from '../../components/ui/HardwareBadge';
 import { MasterHeader } from '../../components/ui/MasterHeader';
 import { getMediaBatchLimit, getClientHardwareProfile, HardwareProfile } from '../../../lib/system/hardwareProfiler';
 import { authenticatedFetch, appendAuthToken, useSessionToken } from '../../../lib/security/clientAuth';
+import { GoogleDriveImportBar } from '../../components/ui/GoogleDriveImportBar';
+import {
+  appendFilesAndGDriveToFormData,
+  checkClientGDriveLimits,
+  isGDriveVirtualFile,
+} from '../../../lib/utils/gdriveClient';
 
 /* ── Format definitions ── */
 const VIDEO_FORMATS = ['mp4', 'mkv', 'mov', 'webm', 'gif'] as const;
@@ -249,7 +255,7 @@ export default function UniversalConverter() {
   const isPhotoOnlyPayload = hasFiles && categoryCounts.PHOTO > 0 && categoryCounts.VIDEO === 0 && categoryCounts.AUDIO === 0;
   const isVideoPayload = hasFiles && categoryCounts.VIDEO > 0;
 
-  const isAudioToVideoMode = hasFiles && isAudioOnlyPayload && activeTab === 'VIDEO' && VIDEO_FORMATS.includes(outputFormat as any);
+  const isAudioToVideoMode = hasFiles && !files.some(isGDriveVirtualFile) && isAudioOnlyPayload && activeTab === 'VIDEO' && VIDEO_FORMATS.includes(outputFormat as any);
 
   /* ── Handlers ── */
   const handleTabChange = useCallback((tab: 'VIDEO' | 'AUDIO' | 'PHOTO') => {
@@ -336,6 +342,13 @@ export default function UniversalConverter() {
   const handleInitialize = useCallback(async () => {
     if (files.length === 0 || processing) return;
 
+    const workload = isAudioFormat ? 'audio' : isImageFormat ? 'photo' : preset === 'remux' ? 'videoRemux' : 'videoEncode';
+    const limitErr = checkClientGDriveLimits(files, workload);
+    if (limitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
+      return;
+    }
+
     const formData = new FormData();
     formData.append('outputFormat', outputFormat);
     formData.append('preset', preset);
@@ -343,7 +356,7 @@ export default function UniversalConverter() {
     formData.append('resolution', resolution);
     formData.append('stripAudio', String(stripAudio));
     formData.append('stripMetadata', String(stripMetadata));
-    files.forEach(f => formData.append('files', f));
+    appendFilesAndGDriveToFormData(formData, files);
     if (isGif) {
       formData.append('gifFps', String(gifFps));
       formData.append('gifPalette', String(gifPalette));
@@ -374,7 +387,7 @@ export default function UniversalConverter() {
 
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
       let res: Response;
-      const isLargeSingleFile = files.length === 1 && !isAudioToVideoMode && (files[0].size > 50 * 1024 * 1024);
+      const isLargeSingleFile = files.length === 1 && !isGDriveVirtualFile(files[0]) && !isAudioToVideoMode && (files[0].size > 50 * 1024 * 1024);
 
       if (isLargeSingleFile) {
         // Zero-overhead direct streaming for large files > 50MB (bypasses 2GB undici multipart buffer bug)
@@ -437,7 +450,7 @@ export default function UniversalConverter() {
     }
   }, [
     files, processing, outputFormat, preset, speed, resolution, stripAudio, stripMetadata,
-    isGif, gifFps, gifPalette, isAudioToVideoMode, attachedVideo, videoStartTime, videoEndTime,
+    isAudioFormat, isImageFormat, isGif, gifFps, gifPalette, isAudioToVideoMode, attachedVideo, videoStartTime, videoEndTime,
     audioSyncMode, visualizerStyle, visualizerColor, visualizerBg, videoLoop, useVisualizer, startJob, updateJob
   ]);
 
@@ -509,6 +522,9 @@ export default function UniversalConverter() {
                   multiple={true}
                   formatsListText={`Drop video, audio, or image files to convert. Precision limits calibrated for your device — up to ${currentBatchLimit} ${activeTab.toLowerCase()} files.`}
                 />
+                <div style={{ padding: '0 24px 20px' }}>
+                  <GoogleDriveImportBar onImported={(vFile) => handleFilesSelected([vFile])} disabled={processing} />
+                </div>
               </motion.div>
             ) : isAudioToVideoMode ? (
               <motion.div
@@ -607,6 +623,23 @@ export default function UniversalConverter() {
                           >
                             {cat}
                           </span>
+                          {isGDriveVirtualFile(file) && (
+                            <span
+                              style={{
+                                fontSize: '0.5625rem',
+                                fontWeight: 700,
+                                padding: '2px 6px',
+                                borderRadius: '2px',
+                                border: '1px solid rgba(255, 90, 0, 0.5)',
+                                color: 'var(--accent)',
+                                background: 'rgba(255, 90, 0, 0.14)',
+                                letterSpacing: '0.06em',
+                                flexShrink: 0,
+                              }}
+                            >
+                              GDRIVE
+                            </span>
+                          )}
                           {(() => {
                             const { stem, ext } = splitFilename(file.name);
                             return (
@@ -686,12 +719,13 @@ export default function UniversalConverter() {
                 </div>
 
                 {/* Add more files dropzone strip */}
-                <div style={{ marginTop: '8px' }}>
+                <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <FileDropzone
                     onFilesSelected={handleFilesSelected}
                     multiple={true}
                     formatsListText="+ Add more files to batch"
                   />
+                  <GoogleDriveImportBar compact onImported={(vFile) => handleFilesSelected([vFile])} disabled={processing} />
                 </div>
               </motion.div>
             )}

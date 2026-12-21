@@ -10,6 +10,14 @@ import { TooltipTop, TooltipBottom } from '../../components/ui/Tooltip';
 import { MasterHeader } from '../../components/ui/MasterHeader';
 import { HardwareBadge } from '../../components/ui/HardwareBadge';
 import { authenticatedFetch, appendAuthToken, useSessionToken } from '../../../lib/security/clientAuth';
+import { GoogleDriveImportBar } from '../../components/ui/GoogleDriveImportBar';
+import {
+  appendFilesAndGDriveToFormData,
+  checkClientGDriveLimits,
+  isGDriveVirtualFile,
+  type GDriveResolvedMeta,
+  type GDriveVirtualFile,
+} from '../../../lib/utils/gdriveClient';
 
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -167,6 +175,13 @@ export default function UniversalCompressorPage() {
     }
   };
 
+  const handleGDriveImported = (vFile: GDriveVirtualFile, meta: GDriveResolvedMeta) => {
+    handleFilesSelected([vFile]);
+    if (meta.duration > 0) {
+      setClientMeta(prev => ({ ...prev, [getFileKey(vFile)]: { duration: meta.duration, width: 0, height: 0 } }));
+    }
+  };
+
   const handleClear = () => {
     uploadAbortRef.current?.abort();
     uploadAbortRef.current = null;
@@ -202,6 +217,7 @@ export default function UniversalCompressorPage() {
 
     let cancelled = false;
     files.forEach(f => {
+      if (isGDriveVirtualFile(f)) return;
       const key = getFileKey(f);
       // eslint-disable-next-line security/detect-object-injection
       if (clientMeta[key]) return;
@@ -256,7 +272,10 @@ export default function UniversalCompressorPage() {
     if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') return;
     if (files.length === 0) return;
 
-    const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+    const localFiles = files.filter(f => !isGDriveVirtualFile(f));
+    if (localFiles.length === 0) return;
+
+    const totalBytes = localFiles.reduce((acc, f) => acc + f.size, 0);
     if (totalBytes > 4 * 1024 * 1024 * 1024) return;
 
     const controller = new AbortController();
@@ -280,7 +299,7 @@ export default function UniversalCompressorPage() {
               imageFormat,
               maxDimension,
               hardwareAccel,
-              files: files.map(f => ({ key: getFileKey(f), name: f.name, size: f.size })),
+              files: localFiles.map(f => ({ key: getFileKey(f), name: f.name, size: f.size })),
             }),
             signal: controller.signal,
           });
@@ -298,7 +317,7 @@ export default function UniversalCompressorPage() {
             try {
               const fd = new FormData();
               fd.append('cacheOnly', 'true');
-              files.forEach(f => {
+              localFiles.forEach(f => {
                 fd.append('fileKeys', getFileKey(f));
                 fd.append('files', f);
               });
@@ -308,7 +327,7 @@ export default function UniversalCompressorPage() {
                 signal: uploadCtrl.signal,
               });
               if (!res.ok) return false;
-              files.forEach(f => uploadedKeysRef.current.add(getFileKey(f)));
+              localFiles.forEach(f => uploadedKeysRef.current.add(getFileKey(f)));
               return true;
             } catch {
               return false;
@@ -327,7 +346,7 @@ export default function UniversalCompressorPage() {
             resultData = await requestJsonEstimate();
           }
         } else if (resultData?.estimates) {
-          files.forEach(f => uploadedKeysRef.current.add(getFileKey(f)));
+          localFiles.forEach(f => uploadedKeysRef.current.add(getFileKey(f)));
         }
 
         if (!controller.signal.aborted && resultData?.estimates) {
@@ -570,6 +589,12 @@ export default function UniversalCompressorPage() {
 
   const handleInitialize = async () => {
     if (files.length === 0 || status === 'processing') return;
+    const workload = activeTab === 'PHOTO' ? 'photo' : activeTab === 'AUDIO' ? 'audio' : 'videoEncode';
+    const limitErr = checkClientGDriveLimits(files, workload);
+    if (limitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
+      return;
+    }
     completedSignatureRef.current = paramsSignature;
 
     const formData = new FormData();
@@ -583,13 +608,15 @@ export default function UniversalCompressorPage() {
     formData.append('maxDimension', maxDimension);
     formData.append('hardwareAccel', String(hardwareAccel));
 
-    files.forEach(f => formData.append('files', f));
+    appendFilesAndGDriveToFormData(formData, files);
 
     try {
       updateJob({
         status: 'processing',
         progress: 0,
-        statusText: files[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING COMPRESSOR...',
+        statusText: files.some(isGDriveVirtualFile)
+          ? 'STREAMING GOOGLE DRIVE MEDIA...'
+          : (files[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING COMPRESSOR...'),
       });
 
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
@@ -662,16 +689,21 @@ export default function UniversalCompressorPage() {
           />
 
           {!hasFiles ? (
-            <FileDropzone
-              onFilesSelected={handleFilesSelected}
-              acceptedTypes={[
-                'mp4', 'mov', 'mkv', 'webm', 'avi',
-                'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
-                'jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'
-              ]}
-              multiple={true}
-              formatsListText="Supports Video (MP4, MOV, MKV), Audio (MP3, WAV, FLAC), and Photos (WEBP, PNG, JPG, AVIF)"
-            />
+            <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
+              <FileDropzone
+                onFilesSelected={handleFilesSelected}
+                acceptedTypes={[
+                  'mp4', 'mov', 'mkv', 'webm', 'avi',
+                  'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
+                  'jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'
+                ]}
+                multiple={true}
+                formatsListText="Supports Video (MP4, MOV, MKV), Audio (MP3, WAV, FLAC), and Photos (WEBP, PNG, JPG, AVIF)"
+              />
+              <div style={{ padding: '0 24px 20px' }}>
+                <GoogleDriveImportBar onImported={handleGDriveImported} disabled={isProcessing} />
+              </div>
+            </div>
           ) : (
             <div data-lenis-prevent style={{ display: 'flex', flexDirection: 'column', flex: 1, padding: '20px 24px 24px', gap: '16px', overflowY: 'auto' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -727,6 +759,23 @@ export default function UniversalCompressorPage() {
                         >
                           {cat}
                         </span>
+                        {isGDriveVirtualFile(file) && (
+                          <span
+                            style={{
+                              fontSize: '9px',
+                              fontWeight: 700,
+                              padding: '2px 6px',
+                              borderRadius: '2px',
+                              border: '1px solid rgba(255, 90, 0, 0.5)',
+                              color: 'var(--accent)',
+                              background: 'rgba(255, 90, 0, 0.14)',
+                              letterSpacing: '0.06em',
+                              flexShrink: 0,
+                            }}
+                          >
+                            GDRIVE
+                          </span>
+                        )}
                         {(() => {
                           const { stem, ext } = splitFilename(file.name);
                           return (
@@ -807,7 +856,7 @@ export default function UniversalCompressorPage() {
               </div>
 
               {/* Add more files dropzone strip */}
-              <div style={{ marginTop: '8px' }}>
+              <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 <FileDropzone
                   onFilesSelected={handleFilesSelected}
                   acceptedTypes={[
@@ -818,6 +867,7 @@ export default function UniversalCompressorPage() {
                   multiple={true}
                   formatsListText="+ Add more files to batch"
                 />
+                <GoogleDriveImportBar compact onImported={handleGDriveImported} disabled={isProcessing} />
               </div>
             </div>
           )}

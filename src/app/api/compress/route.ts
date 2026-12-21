@@ -9,8 +9,16 @@ import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
-import { isConstrainedContainer } from '../../../lib/system/serverHardwareProfiler';
+import { isConstrainedContainer, getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import { buildSoftwareVideoCompressArgs } from '../../../lib/media/videoCompressArgs';
+import {
+  parseFormDataGDriveEntries,
+  resolveGoogleDriveStream,
+  computeGdriveHardwareLimits,
+  assertGdriveWorkloadAllowed,
+  buildFfmpegInputArgs,
+  GDriveValidationError,
+} from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,8 +50,9 @@ export async function POST(req: NextRequest) {
     
     const hardwareAccel = formData.get('hardwareAccel') === 'true';
     const rawFiles = formData.getAll('files') as File[];
+    const rawGDrive = parseFormDataGDriveEntries(formData);
 
-    if (rawFiles.length === 0) {
+    if (rawFiles.length === 0 && rawGDrive.length === 0) {
       return NextResponse.json({ error: 'No files provided' }, { status: 400 });
     }
 
@@ -58,7 +67,8 @@ export async function POST(req: NextRequest) {
       imageFormat,
       maxDimension,
       hardwareAccel,
-      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type }))
+      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
+      ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
     };
 
     const validation = CompressInputSchema.safeParse(payload);
@@ -68,7 +78,17 @@ export async function POST(req: NextRequest) {
 
     const masterDir = createJobDir(masterJobId);
     ((globalThis as any)[Symbol.for('celestial.activeJobDirs')] ??= new Set<string>()).add(masterJobId);
-    const inputPaths: string[] = [];
+
+    interface CompressInputEntry {
+      source: string;
+      displayName: string;
+      isRemote: boolean;
+      remoteHeaders?: string;
+      maxOutputBytes?: number | null;
+      preProbedInfo?: { hasVideo: boolean; hasAudio: boolean; duration: number };
+    }
+
+    const inputEntries: CompressInputEntry[] = [];
     const seenInputNames = new Set<string>();
     for (let idx = 0; idx < rawFiles.length; idx++) {
       // eslint-disable-next-line security/detect-object-injection
@@ -79,7 +99,42 @@ export async function POST(req: NextRequest) {
         safeName = `${parsedName.name}_${idx + 1}${parsedName.ext}`;
       }
       seenInputNames.add(safeName);
-      inputPaths.push(await writeInputFile(masterJobId, safeName, f));
+      inputEntries.push({
+        source: await writeInputFile(masterJobId, safeName, f),
+        displayName: safeName,
+        isRemote: false,
+      });
+    }
+
+    if (rawGDrive.length > 0) {
+      const profile = await getServerHardwareProfile();
+      const hw = computeGdriveHardwareLimits(profile);
+      for (let gIdx = 0; gIdx < rawGDrive.length; gIdx++) {
+        // eslint-disable-next-line security/detect-object-injection
+        const entry = rawGDrive[gIdx];
+        const resolved = await resolveGoogleDriveStream(entry.url);
+        let safeName = resolved.filename;
+        if (seenInputNames.has(safeName)) {
+          const parsedName = path.parse(safeName);
+          safeName = `${parsedName.name}_drive_${gIdx + 1}${parsedName.ext}`;
+        }
+        seenInputNames.add(safeName);
+
+        const ext = path.extname(safeName).toLowerCase();
+        const probed = await probeMediaStreams(resolved.streamUrl, resolved.ffmpegHeaders);
+        const isImg = IMAGE_EXTS.has(ext) || (!probed.hasVideo && !probed.hasAudio);
+        const isAud = AUDIO_EXTS.has(ext) || (probed.hasAudio && !probed.hasVideo);
+        assertGdriveWorkloadAllowed(resolved, hw, isImg ? 'photo' : isAud ? 'audio' : 'videoEncode');
+
+        inputEntries.push({
+          source: resolved.streamUrl,
+          displayName: safeName,
+          isRemote: true,
+          remoteHeaders: resolved.ffmpegHeaders,
+          maxOutputBytes: hw.maxOutputBytes,
+          preProbedInfo: probed,
+        });
+      }
     }
 
     let hwEncoder: string | null = null;
@@ -128,14 +183,15 @@ export async function POST(req: NextRequest) {
         try {
           const generatedFiles: { name: string; size: number; downloadUrl: string }[] = [];
 
-          for (let i = 0; i < inputPaths.length; i++) {
+          for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
-            const inputPath = inputPaths[i];
-            const parsed = path.parse(inputPath);
+            const entry = inputEntries[i];
+            const inputPath = entry.source;
+            const parsed = path.parse(entry.displayName);
             const ext = parsed.ext.toLowerCase();
 
-            const info = await probeMediaStreams(inputPath);
+            const info = entry.preProbedInfo ?? (entry.remoteHeaders ? await probeMediaStreams(inputPath, entry.remoteHeaders) : await probeMediaStreams(inputPath));
             const isImage = IMAGE_EXTS.has(ext) || (!info.hasVideo && !info.hasAudio);
             const isAudioOnly = AUDIO_EXTS.has(ext) || (info.hasAudio && !info.hasVideo);
             let outputExt = ext;
@@ -152,13 +208,13 @@ export async function POST(req: NextRequest) {
               outputFileName = `compressed_${parsed.name}.mp4`;
             }
             const outputPath = path.join(masterDir, outputFileName);
-            const args = ['-i', inputPath];
+            const args = buildFfmpegInputArgs(inputPath, entry.isRemote, entry.remoteHeaders);
 
             if (isImage) {
               let imageProcessed = false;
 
               // Priority 1: High performance native cwebp for WebP target
-              if (imageFormat === 'webp') {
+              if (!entry.isRemote && imageFormat === 'webp') {
                 try {
                   const cwebpArgs = ['-q', String(imageQuality)];
                   if (maxDimension !== 'original') {
@@ -174,7 +230,7 @@ export async function POST(req: NextRequest) {
               }
 
               // Priority 2: macOS native sips for JPEG / PNG
-              if (!imageProcessed && (imageFormat === 'jpeg' || imageFormat === 'png')) {
+              if (!entry.isRemote && !imageProcessed && (imageFormat === 'jpeg' || imageFormat === 'png')) {
                 try {
                   const sipsFormat = imageFormat === 'jpeg' ? 'jpeg' : 'png';
                   const sipsArgs = ['-s', 'format', sipsFormat];
@@ -195,7 +251,7 @@ export async function POST(req: NextRequest) {
 
               // Priority 3: Universal FFmpeg image2 encoder fallback
               if (!imageProcessed) {
-                const imgArgs = ['-i', inputPath];
+                const imgArgs = buildFfmpegInputArgs(inputPath, entry.isRemote, entry.remoteHeaders);
                 if (maxDimension !== 'original') {
                   const maxDim = parseInt(maxDimension, 10);
                   imgArgs.push('-vf', `scale='if(gt(iw,ih),min(iw,${maxDim}),-2)':'if(gt(ih,iw),min(ih,${maxDim}),-2)'`);
@@ -226,7 +282,7 @@ export async function POST(req: NextRequest) {
                 }
               }
 
-              const globalProg = Math.round(((i + 1) * 100) / rawFiles.length);
+              const globalProg = Math.round(((i + 1) * 100) / inputEntries.length);
               controller.enqueue(new TextEncoder().encode(`data: {"progress":${globalProg},"fileIndex":${i}}\n\n`));
             } else if (isAudioOnly) {
               outputExt = `.${audioFormat}`;
@@ -241,9 +297,12 @@ export async function POST(req: NextRequest) {
               if (outputExt === '.m4a' || outputExt === '.mp4') {
                 args.push('-movflags', '+faststart');
               }
+              if (entry.isRemote && entry.maxOutputBytes) {
+                args.push('-fs', String(entry.maxOutputBytes));
+              }
               args.push('-y', outputPath);
 
-              const ffmpegStream = executeFfmpeg(inputPath, args);
+              const ffmpegStream = entry.isRemote && info.duration > 0 ? executeFfmpeg(inputPath, args, info.duration) : executeFfmpeg(inputPath, args);
               const reader = ffmpegStream.getReader();
               activeReader = reader;
               const decoder = new TextDecoder();
@@ -258,7 +317,7 @@ export async function POST(req: NextRequest) {
                   const match = msg.match(/"progress":(\d+)/);
                   if (match) {
                     const localProg = parseInt(match[1], 10);
-                    const globalProg = Math.round(((i * 100) + localProg) / rawFiles.length);
+                    const globalProg = Math.round(((i * 100) + localProg) / inputEntries.length);
                     controller.enqueue(new TextEncoder().encode(`data: {"progress":${globalProg},"fileIndex":${i}}\n\n`));
                   }
                 }
@@ -314,10 +373,13 @@ export async function POST(req: NextRequest) {
               if (outputExt === '.mp4' || outputExt === '.mov' || outputExt === '.m4a') {
                 args.push('-movflags', '+faststart');
               }
+              if (entry.isRemote && entry.maxOutputBytes) {
+                args.push('-fs', String(entry.maxOutputBytes));
+              }
               args.push('-y', outputPath);
 
               if (req.signal?.aborted || cleanedUp) break;
-              const ffmpegStream = executeFfmpeg(inputPath, args);
+              const ffmpegStream = entry.isRemote && info.duration > 0 ? executeFfmpeg(inputPath, args, info.duration) : executeFfmpeg(inputPath, args);
               activeStream = ffmpegStream;
               if (req.signal?.aborted || cleanedUp) {
                 void ffmpegStream.cancel();
@@ -343,7 +405,7 @@ export async function POST(req: NextRequest) {
                   const match = msg.match(/"progress":(\d+)/);
                   if (match) {
                     const localProg = parseInt(match[1], 10);
-                    const globalProg = Math.round(((i * 100) + localProg) / rawFiles.length);
+                    const globalProg = Math.round(((i * 100) + localProg) / inputEntries.length);
                     controller.enqueue(new TextEncoder().encode(`data: {"progress":${globalProg},"fileIndex":${i}}\n\n`));
                   }
                 }
@@ -461,6 +523,9 @@ export async function POST(req: NextRequest) {
 
   } catch (err: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (err instanceof GDriveValidationError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
     const { error: msg, status } = sanitizeError(err, 'POST /api/compress');
     return NextResponse.json({ error: msg }, { status });
   }

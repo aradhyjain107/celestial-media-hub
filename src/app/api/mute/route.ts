@@ -8,6 +8,15 @@ import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
+import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
+import {
+  parseFormDataGDriveEntries,
+  resolveGoogleDriveStream,
+  computeGdriveHardwareLimits,
+  assertGdriveWorkloadAllowed,
+  buildFfmpegInputArgs,
+  GDriveValidationError,
+} from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,12 +32,14 @@ export async function POST(req: NextRequest) {
     const formData = await req.formData();
     const mode = formData.get('mode') as 'remove' | 'silence' || 'remove';
     const rawFiles = formData.getAll('files') as File[];
+    const rawGDrive = parseFormDataGDriveEntries(formData);
     
-    if (rawFiles.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    if (rawFiles.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
 
     const payload = {
       mode,
-      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type }))
+      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
+      ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
     };
 
     const validation = MuteInputSchema.safeParse(payload);
@@ -36,7 +47,15 @@ export async function POST(req: NextRequest) {
 
     const masterDir = createJobDir(masterJobId);
     ((globalThis as any)[Symbol.for('celestial.activeJobDirs')] ??= new Set<string>()).add(masterJobId);
-    const inputPaths: string[] = [];
+    interface MuteInputEntry {
+      source: string;
+      displayName: string;
+      isRemote: boolean;
+      remoteHeaders?: string;
+      maxOutputBytes?: number | null;
+      info: { hasVideo: boolean; hasAudio: boolean; videoCodec?: string; audioCodec?: string; duration: number };
+    }
+    const inputEntries: MuteInputEntry[] = [];
     const seenInputNames = new Set<string>();
     for (let idx = 0; idx < rawFiles.length; idx++) {
       // eslint-disable-next-line security/detect-object-injection
@@ -47,14 +66,42 @@ export async function POST(req: NextRequest) {
         safeName = `${parsedName.name}_${idx + 1}${parsedName.ext}`;
       }
       seenInputNames.add(safeName);
-      inputPaths.push(await writeInputFile(masterJobId, safeName, f));
-    }
-
-    for (const inputPath of inputPaths) {
-      const info = await probeMediaStreams(inputPath);
+      const localPath = await writeInputFile(masterJobId, safeName, f);
+      const info = await probeMediaStreams(localPath);
       if (!info.hasVideo) {
         cleanupJobDir(masterJobId);
         return NextResponse.json({ error: 'Input file contains no video stream.' }, { status: 400 });
+      }
+      inputEntries.push({ source: localPath, displayName: safeName, isRemote: false, info });
+    }
+
+    if (rawGDrive.length > 0) {
+      const profile = await getServerHardwareProfile();
+      const hw = computeGdriveHardwareLimits(profile);
+      for (let gIdx = 0; gIdx < rawGDrive.length; gIdx++) {
+        // eslint-disable-next-line security/detect-object-injection
+        const entry = rawGDrive[gIdx];
+        const resolved = await resolveGoogleDriveStream(entry.url);
+        assertGdriveWorkloadAllowed(resolved, hw, 'videoRemux');
+        let safeName = resolved.filename;
+        if (seenInputNames.has(safeName)) {
+          const parsedName = path.parse(safeName);
+          safeName = `${parsedName.name}_drive_${gIdx + 1}${parsedName.ext}`;
+        }
+        seenInputNames.add(safeName);
+        const info = await probeMediaStreams(resolved.streamUrl, resolved.ffmpegHeaders);
+        if (!info.hasVideo) {
+          cleanupJobDir(masterJobId);
+          return NextResponse.json({ error: 'Input file contains no video stream.' }, { status: 400 });
+        }
+        inputEntries.push({
+          source: resolved.streamUrl,
+          displayName: safeName,
+          isRemote: true,
+          remoteHeaders: resolved.ffmpegHeaders,
+          maxOutputBytes: hw.maxOutputBytes,
+          info,
+        });
       }
     }
 
@@ -91,16 +138,17 @@ export async function POST(req: NextRequest) {
     const stream = new ReadableStream({
       async start(controller) {
         try {
-          for (let i = 0; i < inputPaths.length; i++) {
+          for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
-            const inputPath = inputPaths[i];
-            const parsed = path.parse(inputPath);
+            const entry = inputEntries[i];
+            const inputPath = entry.source;
+            const parsed = path.parse(entry.displayName);
             const outputPath = path.join(masterDir, `muted_${parsed.name}${parsed.ext}`);
-            const info = await probeMediaStreams(inputPath);
+            const info = entry.isRemote ? entry.info : await probeMediaStreams(inputPath);
             
             const ext = parsed.ext.toLowerCase();
-            const args = ['-i', inputPath];
+            const args = buildFfmpegInputArgs(inputPath, entry.isRemote, entry.remoteHeaders);
             if (mode === 'remove') {
               args.push('-map', '0:v:0?', '-c:v', 'copy', '-an');
             } else {
@@ -125,10 +173,14 @@ export async function POST(req: NextRequest) {
               args.push('-movflags', '+faststart');
             }
 
+            if (entry.isRemote && entry.maxOutputBytes) {
+              args.push('-fs', String(entry.maxOutputBytes));
+            }
+
             args.push('-y', outputPath);
 
             if (req.signal?.aborted || cleanedUp) break;
-            const ffmpegStream = executeFfmpeg(inputPath, args);
+            const ffmpegStream = entry.isRemote && info.duration > 0 ? executeFfmpeg(inputPath, args, info.duration) : executeFfmpeg(inputPath, args);
             activeStream = ffmpegStream;
             if (req.signal?.aborted || cleanedUp) {
               void ffmpegStream.cancel();
@@ -158,7 +210,7 @@ export async function POST(req: NextRequest) {
                 const match = msg.match(/"progress":(\d+)/);
                 if (match) {
                   const localProg = parseInt(match[1], 10);
-                  const globalProg = Math.round(((i * 100) + localProg) / rawFiles.length);
+                  const globalProg = Math.round(((i * 100) + localProg) / inputEntries.length);
                   controller.enqueue(new TextEncoder().encode(`data: {"progress":${globalProg}}\n\n`));
                 }
               }
@@ -246,6 +298,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (error instanceof GDriveValidationError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     const { error: msg, status } = sanitizeError(error, 'POST /api/mute');
     return NextResponse.json({ error: msg }, { status });
   }

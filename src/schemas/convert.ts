@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { FileUploadSchema } from './shared';
+import { FileUploadSchema, GDriveSourceSchema } from './shared';
 
 export const ConvertInputSchema = z.object({
   file: FileUploadSchema.optional(),
   files: z.array(FileUploadSchema).max(200).optional(),
+  gdriveUrls: z.array(GDriveSourceSchema).max(50).optional(),
   videoFile: FileUploadSchema.optional(),
   outputFormat: z.enum(['mp4','mkv','mov','webm','gif','mp3','wav','m4a','ogg','flac','png','jpg','jpeg','webp','bmp','tiff','avif']),
   preset: z.enum(['whatsapp','discord','email','twitter','instagram','tiktok','high','custom','auto','remux']).default('auto'),

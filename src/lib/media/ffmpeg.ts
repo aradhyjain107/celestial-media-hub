@@ -351,21 +351,48 @@ export function getFfprobePath(): string {
   return path.join(dir, `ffprobe${ext}`);
 }
 
-export async function probeMediaStreams(inputPath: string): Promise<MediaStreamInfo> {
+export function buildFfmpegInputArgs(source: string, isRemote: boolean, remoteHeaders?: string): string[] {
+  if (!isRemote) {
+    return ['-i', source];
+  }
+  return [
+    ...(remoteHeaders ? ['-headers', remoteHeaders] : []),
+    '-reconnect', '1',
+    '-reconnect_streamed', '1',
+    '-reconnect_delay_max', '5',
+    '-i', source,
+  ];
+}
+
+export async function probeMediaStreams(inputPath: string, extraHeaders?: string): Promise<MediaStreamInfo> {
   return new Promise((resolve) => {
     const ffprobePath = getFfprobePath();
-    const ffprobe = cp.spawn(ffprobePath, [
+    const probeArgs = [
       '-v', 'quiet',
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
+      ...(extraHeaders ? ['-headers', extraHeaders] : []),
       inputPath,
-    ]);
+    ];
+    const ffprobe = cp.spawn(ffprobePath, probeArgs);
+
+    const isRemote = inputPath.startsWith('https://') || inputPath.startsWith('http://');
+    const timeoutTimer = isRemote
+      ? setTimeout(() => {
+          try { ffprobe.kill('SIGKILL'); } catch {}
+          resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+        }, 15_000)
+      : null;
+    if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
+      timeoutTimer.unref();
+    }
 
     let output = '';
     ffprobe.stdout.on('data', chunk => output += chunk.toString());
 
     ffprobe.on('close', code => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       if (code !== 0) {
         return resolve({ hasVideo: false, hasAudio: false, duration: 0 });
       }
@@ -397,6 +424,7 @@ export async function probeMediaStreams(inputPath: string): Promise<MediaStreamI
     });
 
     ffprobe.on('error', () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       resolve({ hasVideo: false, hasAudio: false, duration: 0 });
     });
   });

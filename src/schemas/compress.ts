@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { FileUploadSchema } from './shared';
+import { FileUploadSchema, GDriveSourceSchema } from './shared';
 
 export const CompressInputSchema = z.object({
-  files: z.array(FileUploadSchema).min(1).max(50),
+  files: z.array(FileUploadSchema).min(0).max(50).default([]),
+  gdriveUrls: z.array(GDriveSourceSchema).max(50).optional(),
   videoCodec: z.enum(['hevc', 'h264', 'av1', 'vp9']).default('hevc'),
   videoCrf: z.number().int().min(18).max(35).default(28),
   videoPreset: z.enum(['ultrafast', 'fast', 'medium', 'slow']).default('medium'),
@@ -13,6 +14,12 @@ export const CompressInputSchema = z.object({
   imageFormat: z.enum(['webp', 'jpeg', 'png', 'avif']).default('webp'),
   maxDimension: z.enum(['original', '3840', '1920', '1080', '800']).default('original'),
   hardwareAccel: z.boolean().default(false),
-});
+}).refine(
+  (data) => data.files.length + (data.gdriveUrls?.length ?? 0) >= 1,
+  {
+    message: 'At least one file or Google Drive URL is required',
+    path: ['files'],
+  }
+);
 
 export type CompressInput = z.infer<typeof CompressInputSchema>;

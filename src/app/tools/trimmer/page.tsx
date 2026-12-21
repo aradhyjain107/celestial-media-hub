@@ -13,6 +13,14 @@ import { TooltipTop } from '../../components/ui/Tooltip';
 import { MasterHeader } from '../../components/ui/MasterHeader';
 import { MasterOptionGrid, OptionItem } from '../../components/ui/MasterOptionGrid';
 import { authenticatedFetch, appendAuthToken, useSessionToken } from '../../../lib/security/clientAuth';
+import { GoogleDriveImportBar } from '../../components/ui/GoogleDriveImportBar';
+import {
+  appendFilesAndGDriveToFormData,
+  checkClientGDriveLimits,
+  isGDriveVirtualFile,
+  type GDriveResolvedMeta,
+  type GDriveVirtualFile,
+} from '../../../lib/utils/gdriveClient';
 
 // Helper to read a File as ArrayBuffer
 const readFileAsArrayBuffer = (file: File): Promise<ArrayBuffer> => {
@@ -122,6 +130,26 @@ export default function AudioTrimmerPage() {
     }
   };
 
+  const handleGDriveImported = (vFile: GDriveVirtualFile, meta: GDriveResolvedMeta) => {
+    if (mode === 'TRIM') {
+      if (audioUrl && audioUrl.startsWith('blob:')) URL.revokeObjectURL(audioUrl);
+      setAudioUrl('');
+      setIsPlaying(false);
+      setFiles([vFile]);
+      const dur = meta.duration > 0 ? meta.duration : 120;
+      setDuration(dur);
+      setCurrentTime(0);
+      setTrimStart(0);
+      setTrimEnd(dur);
+      setWaveform({
+        left: Float32Array.from({ length: 320 }, (_, i) => 0.22 + 0.35 * Math.abs(Math.sin(i * 0.17))),
+      });
+      updateJob({ statusText: `LOADED DRIVE STREAM: ${vFile.name}` });
+    } else {
+      void handleFilesSelected([vFile]);
+    }
+  };
+
   // Playback controls
   useEffect(() => {
     const audio = audioRef.current;
@@ -137,7 +165,7 @@ export default function AudioTrimmerPage() {
 
   const togglePlay = () => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || !audioUrl) return;
     if (isPlaying) audio.pause();
     else audio.play();
   };
@@ -192,6 +220,12 @@ export default function AudioTrimmerPage() {
   const handleInitialize = async () => {
     if (files.length === 0 || processing) return;
 
+    const limitErr = checkClientGDriveLimits(files, 'audio');
+    if (limitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
+      return;
+    }
+
     const formData = new FormData();
     formData.append('mode', mode.toLowerCase());
     formData.append('outputFormat', selectedFormat.toLowerCase());
@@ -204,7 +238,7 @@ export default function AudioTrimmerPage() {
     } else {
       formData.append('crossfade', String(crossfade));
     }
-    files.forEach(f => formData.append('files', f));
+    appendFilesAndGDriveToFormData(formData, files);
 
     try {
       updateJob({
@@ -266,12 +300,17 @@ export default function AudioTrimmerPage() {
           />
 
           {(!hasFiles || mode === 'MERGE') && (
-            <FileDropzone
-              onFilesSelected={handleFilesSelected}
-              acceptedTypes={['mp3', 'wav', 'flac', 'm4a', 'aac']}
-              multiple={mode === 'MERGE'}
-              formatsListText="Accepted formats: MP3, WAV, FLAC, M4A, AAC"
-            />
+            <div style={{ display: 'flex', flexDirection: 'column', flex: (!hasFiles && mode === 'TRIM') ? 1 : undefined }}>
+              <FileDropzone
+                onFilesSelected={handleFilesSelected}
+                acceptedTypes={['mp3', 'wav', 'flac', 'm4a', 'aac']}
+                multiple={mode === 'MERGE'}
+                formatsListText="Accepted formats: MP3, WAV, FLAC, M4A, AAC"
+              />
+              <div style={{ padding: '0 24px 20px' }}>
+                <GoogleDriveImportBar compact={mode === 'MERGE' && hasFiles} onImported={handleGDriveImported} disabled={processing} />
+              </div>
+            </div>
           )}
 
           {hasFiles && mode === 'TRIM' && waveform && (
@@ -474,6 +513,11 @@ export default function AudioTrimmerPage() {
                   {files.map((f, idx) => (
                     <div key={idx} className="mono-data" data-testid="merge-file-item" style={{ padding: '4px 0', borderBottom: '1px solid rgba(42,42,42,0.5)' }}>
                       {f.name}
+                      {isGDriveVirtualFile(f) && (
+                        <span style={{ color: 'var(--accent)', marginLeft: '6px', fontSize: '0.625rem', fontWeight: 700 }}>
+                          [GDRIVE]
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>

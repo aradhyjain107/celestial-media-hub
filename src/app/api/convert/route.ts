@@ -17,6 +17,17 @@ import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { isPdfFile, convertPdfToImage } from '../../../lib/media/pdfRasterizer';
 import { createZipArchive } from '../../../lib/utils/archive';
+import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
+import {
+  parseFormDataGDriveEntries,
+  resolveGoogleDriveStream,
+  computeGdriveHardwareLimits,
+  assertGdriveWorkloadAllowed,
+  buildFfmpegInputArgs,
+  downloadRemoteStreamToJobFile,
+  GDriveValidationError,
+  type GDriveWorkload,
+} from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,8 +35,18 @@ const AUDIO_ONLY_FORMATS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
 const VIDEO_FORMATS = ['mp4', 'mkv', 'mov', 'webm', 'gif'];
 const IMAGE_FORMATS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff', 'avif'];
 
-async function buildConvertArgs(inputPath: string, opts: any, preset: string): Promise<{ args: string[]; strategy: string; reason: string }> {
-  const args: string[] = ['-i', inputPath, '-threads', getOptimalFfmpegThreads()];
+async function buildConvertArgs(
+  inputPath: string,
+  opts: any,
+  preset: string,
+  displayName?: string
+): Promise<{ args: string[]; strategy: string; reason: string }> {
+  const isRemote = Boolean(opts?.isRemote);
+  const args: string[] = [
+    ...buildFfmpegInputArgs(inputPath, isRemote, opts?.remoteHeaders),
+    '-threads',
+    getOptimalFfmpegThreads(),
+  ];
 
   const isAudioTarget = AUDIO_ONLY_FORMATS.includes(opts.outputFormat);
   const isVideoContainerSupportingH264 = !isAudioTarget && !opts.isImage && !opts.isGif && opts.outputFormat !== 'webm';
@@ -106,7 +127,7 @@ async function buildConvertArgs(inputPath: string, opts: any, preset: string): P
       }
       return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'High quality preset — hardware accelerated' };
     } else if (preset === 'remux') {
-      const streamInfo = await probeMediaStreams(inputPath);
+      const streamInfo = await probeMediaStreams(inputPath, opts?.remoteHeaders);
       const isQuickTimeContainer = opts.outputFormat === 'mp4' || opts.outputFormat === 'mov' || opts.outputFormat === 'm4a';
       const isAudioIncompatibleWithQuickTime = isQuickTimeContainer && streamInfo.hasAudio && streamInfo.audioCodec && !['aac', 'mp3', 'alac', 'pcm_s16le', 'pcm_s24le'].includes(streamInfo.audioCodec.toLowerCase());
       const isHevc = streamInfo.videoCodec && (streamInfo.videoCodec.toLowerCase().includes('hevc') || streamInfo.videoCodec.toLowerCase().includes('h265'));
@@ -138,8 +159,8 @@ async function buildConvertArgs(inputPath: string, opts: any, preset: string): P
     }
   }
 
-  const streamInfo = await probeMediaStreams(inputPath);
-  const parsedInput = path.parse(inputPath);
+  const streamInfo = await probeMediaStreams(inputPath, opts?.remoteHeaders);
+  const parsedInput = path.parse(displayName || inputPath);
   const inputExt = parsedInput.ext.replace('.', '').toLowerCase();
   const targetExt = opts.outputFormat.toLowerCase();
   const isQuickTimeContainer = targetExt === 'mp4' || targetExt === 'mov' || targetExt === 'm4a';
@@ -674,6 +695,7 @@ export async function POST(req: NextRequest) {
     const gifPalette    = formData.has('gifPalette')    ? formData.get('gifPalette') !== 'false'         : undefined;
     const rawFiles      = formData.getAll('files')      as File[];
     const singleFile    = formData.get('file')           as File | null;
+    const rawGDrive     = parseFormDataGDriveEntries(formData);
     const singleVideoFile = (formData.get('videoFile') || formData.get('attachedVideo')) as File | null;
 
     const videoStartTime  = formData.has('videoStartTime') ? parseFloat(formData.get('videoStartTime') as string) : undefined;
@@ -686,7 +708,7 @@ export async function POST(req: NextRequest) {
     const useVisualizer   = formData.get('useVisualizer') === 'true';
 
     const filesToProcess = rawFiles.length > 0 ? rawFiles : (singleFile ? [singleFile] : []);
-    if (filesToProcess.length === 0) return NextResponse.json({ error: 'No file provided' }, { status: 400 });
+    if (filesToProcess.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No file provided' }, { status: 400 });
 
     const payload: any = {
       preset,
@@ -697,6 +719,7 @@ export async function POST(req: NextRequest) {
       stripMetadata,
       file: singleFile ? { filename: singleFile.name, size: singleFile.size, mimetype: singleFile.type } : undefined,
       files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
+      ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
       videoFile: singleVideoFile ? { filename: singleVideoFile.name, size: singleVideoFile.size, mimetype: singleVideoFile.type } : undefined,
     };
 
@@ -718,6 +741,37 @@ export async function POST(req: NextRequest) {
     ((globalThis as any)[Symbol.for('celestial.activeJobDirs')] ??= new Set<string>()).add(jobId);
     const isGif   = outputFormat === 'gif';
     const isImage = IMAGE_FORMATS.includes(outputFormat);
+    const isAudioTarget = AUDIO_ONLY_FORMATS.includes(outputFormat.toLowerCase());
+    const driveWorkload: GDriveWorkload = isAudioTarget
+      ? 'audio'
+      : isImage
+        ? 'photo'
+        : preset === 'remux'
+          ? 'videoRemux'
+          : 'videoEncode';
+
+    interface ResolvedRemoteConvertEntry {
+      streamUrl: string;
+      displayName: string;
+      remoteHeaders?: string;
+      maxOutputBytes?: number | null;
+    }
+    const resolvedRemoteEntries: ResolvedRemoteConvertEntry[] = [];
+    if (rawGDrive.length > 0) {
+      const profile = await getServerHardwareProfile();
+      const hw = computeGdriveHardwareLimits(profile);
+      for (const entry of rawGDrive) {
+        const resolved = await resolveGoogleDriveStream(entry.url);
+        assertGdriveWorkloadAllowed(resolved, hw, driveWorkload);
+        resolvedRemoteEntries.push({
+          streamUrl: resolved.streamUrl,
+          displayName: resolved.filename,
+          remoteHeaders: resolved.ffmpegHeaders,
+          maxOutputBytes: hw.maxOutputBytes,
+        });
+      }
+    }
+
     const opts    = {
       outputFormat,
       speed,
@@ -730,7 +784,8 @@ export async function POST(req: NextRequest) {
       gifPalette: validated.gifPalette,
     };
 
-    const isMultiFile = filesToProcess.length > 1;
+    const totalItemCount = filesToProcess.length + resolvedRemoteEntries.length;
+    const isMultiFile = totalItemCount > 1;
 
     let activeReader: ReadableStreamDefaultReader | null = null;
     let activeStream: ReadableStream | null = null;
@@ -767,16 +822,21 @@ export async function POST(req: NextRequest) {
         const enc = new TextEncoder();
         try {
           if (!isMultiFile) {
+            const remoteEntry = filesToProcess.length === 0 ? resolvedRemoteEntries[0] : null;
             const rawFile = filesToProcess[0];
-            const inputPath = await writeInputFile(jobId, rawFile.name, rawFile);
+            let inputPath = remoteEntry
+              ? remoteEntry.streamUrl
+              : await writeInputFile(jobId, rawFile.name, rawFile);
+            const displayName = remoteEntry ? remoteEntry.displayName : rawFile.name;
+            const isRemote = Boolean(remoteEntry);
             const outputFileName = `output.${outputFormat}`;
             const outputPath = path.join(masterDir, outputFileName);
 
-            const streamInfo = await probeMediaStreams(inputPath);
+            const streamInfo = remoteEntry?.remoteHeaders ? await probeMediaStreams(inputPath, remoteEntry.remoteHeaders) : await probeMediaStreams(inputPath);
             const isAudioInput = !streamInfo.hasVideo && streamInfo.hasAudio;
             const isVideoTarget = VIDEO_FORMATS.includes(outputFormat.toLowerCase());
 
-            if (isAudioInput && isVideoTarget && singleVideoFile && !useVisualizer) {
+            if (isAudioInput && isVideoTarget && singleVideoFile && !useVisualizer && !isRemote) {
               // Branch 1: Audio + Attached Video Synthesis
               const videoPath = await writeInputFile(jobId, singleVideoFile.name, singleVideoFile);
               const videoStreamInfo = await probeMediaStreams(videoPath);
@@ -843,7 +903,7 @@ export async function POST(req: NextRequest) {
                 ));
               }
 
-            } else if (isAudioInput && isVideoTarget && (!singleVideoFile || useVisualizer)) {
+            } else if (isAudioInput && isVideoTarget && (!singleVideoFile || useVisualizer) && !isRemote) {
               // Branch 2: Audio + Visualizer Synthesis
               const synthesis = resolveVisualizerSynthesis({
                 audioPath: inputPath,
@@ -904,8 +964,17 @@ export async function POST(req: NextRequest) {
                 ));
               }
 
-            } else if (isPdfFile(inputPath) && IMAGE_FORMATS.includes(outputFormat)) {
+            } else if (isPdfFile(displayName) && IMAGE_FORMATS.includes(outputFormat)) {
               // Branch 3: PDF Document Rasterization to Image (All Pages)
+              if (isRemote && remoteEntry) {
+                inputPath = await downloadRemoteStreamToJobFile(
+                  jobId,
+                  displayName,
+                  remoteEntry.streamUrl,
+                  100 * 1024 * 1024,
+                  remoteEntry.remoteHeaders
+                );
+              }
               controller.enqueue(enc.encode(
                 `data: {"strategy":"PDF-RASTERIZE","strategyReason":${JSON.stringify(`Rasterize PDF document pages to ${outputFormat.toUpperCase()}`)}}\n\n`
               ));
@@ -931,7 +1000,13 @@ export async function POST(req: NextRequest) {
 
             } else {
               // Branch 4: Standard single file convert
-              const { args, strategy, reason } = await buildConvertArgs(inputPath, opts, preset);
+              const branchOpts = isRemote
+                ? { ...opts, isRemote: true, remoteHeaders: remoteEntry?.remoteHeaders }
+                : opts;
+              const { args, strategy, reason } = await buildConvertArgs(inputPath, branchOpts, preset, displayName);
+              if (isRemote && remoteEntry?.maxOutputBytes) {
+                args.push('-fs', String(remoteEntry.maxOutputBytes));
+              }
               args.push('-y', outputPath);
 
               controller.enqueue(enc.encode(
@@ -939,7 +1014,7 @@ export async function POST(req: NextRequest) {
               ));
 
               if (req.signal?.aborted || cleanedUp) return;
-              const ffmpegStream = executeFfmpeg(inputPath, args);
+              const ffmpegStream = isRemote && streamInfo.duration > 0 ? executeFfmpeg(inputPath, args, streamInfo.duration) : executeFfmpeg(inputPath, args);
               activeStream = ffmpegStream;
               if (req.signal?.aborted || cleanedUp) {
                 void ffmpegStream.cancel();
@@ -984,36 +1059,63 @@ export async function POST(req: NextRequest) {
           } else {
             // Multi-file batch processing
             controller.enqueue(enc.encode(
-              `data: {"strategy":"ENCODE","strategyReason":${JSON.stringify(`Batch convert ${filesToProcess.length} files to ${outputFormat.toUpperCase()}`)}}\n\n`
+              `data: {"strategy":"ENCODE","strategyReason":${JSON.stringify(`Batch convert ${totalItemCount} files to ${outputFormat.toUpperCase()}`)}}\n\n`
             ));
 
+            const batchEntries: Array<{
+              isRemote: boolean;
+              file?: File;
+              remote?: ResolvedRemoteConvertEntry;
+              displayName: string;
+            }> = [
+              ...filesToProcess.map((f) => ({ isRemote: false, file: f, displayName: f.name })),
+              ...resolvedRemoteEntries.map((r) => ({ isRemote: true, remote: r, displayName: r.displayName })),
+            ];
+
             const seenInputNames = new Set<string>();
-            for (let i = 0; i < filesToProcess.length; i++) {
+            for (let i = 0; i < batchEntries.length; i++) {
               if (req.signal?.aborted || cleanedUp) break;
               // eslint-disable-next-line security/detect-object-injection
-              const f = filesToProcess[i];
-              let safeInputName = f.name;
+              const item = batchEntries[i];
+              let safeInputName = item.displayName;
               if (seenInputNames.has(safeInputName)) {
                 const parsedIn = path.parse(safeInputName);
                 safeInputName = `${parsedIn.name}_${i + 1}${parsedIn.ext}`;
               }
               seenInputNames.add(safeInputName);
-              const inputPath = await writeInputFile(jobId, safeInputName, f);
+              let inputPath = item.isRemote && item.remote
+                ? item.remote.streamUrl
+                : await writeInputFile(jobId, safeInputName, item.file!);
               if (req.signal?.aborted || cleanedUp) break;
-              const parsed = path.parse(f.name);
+              const parsed = path.parse(item.displayName);
               const outputFileName = `converted_${i + 1}_${parsed.name}.${outputFormat}`;
               const outputPath = path.join(masterDir, outputFileName);
 
-              if (isPdfFile(inputPath) && IMAGE_FORMATS.includes(outputFormat)) {
+              if (isPdfFile(item.displayName) && IMAGE_FORMATS.includes(outputFormat)) {
                 if (req.signal?.aborted || cleanedUp) break;
-                const globalProgStart = Math.round((i * 100) / filesToProcess.length);
+                if (item.isRemote && item.remote) {
+                  inputPath = await downloadRemoteStreamToJobFile(
+                    jobId,
+                    safeInputName,
+                    item.remote.streamUrl,
+                    100 * 1024 * 1024,
+                    item.remote.remoteHeaders
+                  );
+                }
+                const globalProgStart = Math.round((i * 100) / batchEntries.length);
                 controller.enqueue(enc.encode(`data: {"progress":${globalProgStart + 10}}\n\n`));
                 await convertPdfToImage(inputPath, outputPath, outputFormat);
-                const globalProgEnd = Math.round(((i + 1) * 100) / filesToProcess.length);
+                const globalProgEnd = Math.round(((i + 1) * 100) / batchEntries.length);
                 controller.enqueue(enc.encode(`data: {"progress":${globalProgEnd}}\n\n`));
               } else {
                 if (req.signal?.aborted || cleanedUp) break;
-                const { args } = await buildConvertArgs(inputPath, opts, preset);
+                const itemOpts = item.isRemote && item.remote
+                  ? { ...opts, isRemote: true, remoteHeaders: item.remote.remoteHeaders }
+                  : opts;
+                const { args } = await buildConvertArgs(inputPath, itemOpts, preset, item.displayName);
+                if (item.isRemote && item.remote?.maxOutputBytes) {
+                  args.push('-fs', String(item.remote.maxOutputBytes));
+                }
                 args.push('-y', outputPath);
 
                 if (req.signal?.aborted || cleanedUp) break;
@@ -1047,7 +1149,7 @@ export async function POST(req: NextRequest) {
                     const match = msg.match(/"progress":(\d+)/);
                     if (match) {
                       const localProg = parseInt(match[1], 10);
-                      const globalProg = Math.round(((i * 100) + localProg) / filesToProcess.length);
+                      const globalProg = Math.round(((i * 100) + localProg) / batchEntries.length);
                       controller.enqueue(enc.encode(`data: {"progress":${globalProg}}\n\n`));
                     }
                   }
@@ -1130,6 +1232,9 @@ export async function POST(req: NextRequest) {
 
   } catch (error: unknown) {
     if (jobId) cleanupJobDir(jobId);
+    if (error instanceof GDriveValidationError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     const { error: msg, status } = sanitizeError(error, 'POST /api/convert');
     return NextResponse.json({ error: msg }, { status });
   }

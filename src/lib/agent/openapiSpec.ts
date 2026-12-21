@@ -440,6 +440,43 @@ export function buildOpenApiSpec(siteUrl = getSiteUrl()) {
           },
         },
       },
+      '/api/gdrive/resolve': {
+        post: {
+          operationId: 'resolveGoogleDriveLink',
+          summary: 'Resolve a public Google Drive file link for zero-disk streaming',
+          description:
+            'Validates a public Google Drive file URL, bypasses large-file confirmation interstitials using a 1-byte Range probe, and returns filename, byte size, stream metadata, and host hardware limits.',
+          tags: ['Media Processing'],
+          security: [{ bearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['url'],
+                  properties: {
+                    url: { type: 'string', format: 'uri' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Resolved Google Drive metadata and host hardware limits',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+            '400': problemErrorResponse('Invalid or private Google Drive link'),
+            '401': problemErrorResponse('Missing or invalid Bearer JWT'),
+            '405': problemErrorResponse('Method not allowed'),
+          },
+        },
+      },
     },
     components: {
       securitySchemes: {
