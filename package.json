@@ -17,6 +17,7 @@
     "build": "node scripts/run-next.mjs build",
     "start": "next start -p 3000",
     "lint": "next lint",
+    "check:secrets": "node scripts/check-secrets.mjs",
     "test": "vitest run",
     "test:qa": "playwright test tests/visual/studio-qa.spec.ts"
   },

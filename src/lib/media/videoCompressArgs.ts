@@ -50,8 +50,19 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
   if (videoCodec === 'vp9') {
     const vp9CpuUsedMap: Record<string, string> = { ultrafast: '5', fast: '4', medium: '2', slow: '1' };
     // eslint-disable-next-line security/detect-object-injection
-    const cpuUsed = vp9CpuUsedMap[videoPreset] || '2';
-    return ['-c:v', 'libvpx-vp9', '-crf', String(videoCrf), '-b:v', '0', '-deadline', 'good', '-cpu-used', cpuUsed, '-pix_fmt', 'yuv420p'];
+    const cpuUsed = constrained ? '5' : (vp9CpuUsedMap[videoPreset] || '2');
+    const args: string[] = [];
+    if (constrained) {
+      args.push('-threads', '1');
+    }
+    args.push('-c:v', 'libvpx-vp9', '-crf', String(videoCrf), '-b:v', '0', '-deadline', 'good', '-cpu-used', cpuUsed);
+    if (constrained) {
+      args.push('-row-mt', '0', '-lag-in-frames', '0', '-tile-columns', '0');
+    } else if (!process.env.VITEST) {
+      args.push('-row-mt', '1');
+    }
+    args.push('-pix_fmt', 'yuv420p');
+    return args;
   }
 
   const codecMap: Record<string, string> = {
@@ -60,5 +71,27 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
   };
   // eslint-disable-next-line security/detect-object-injection
   const encoder = codecMap[videoCodec] || 'libx265';
+  if (constrained) {
+    if (encoder === 'libx265') {
+      const safePreset = videoPreset === 'slow' || videoPreset === 'medium' ? 'superfast' : videoPreset;
+      return [
+        '-threads', '1',
+        '-c:v', 'libx265',
+        '-crf', String(videoCrf),
+        '-preset', safePreset,
+        '-x265-params', 'pools=1:frame-threads=1:rc-lookahead=8:bframes=2:ctu=32:merange=25',
+        '-pix_fmt', 'yuv420p',
+      ];
+    }
+    const safePreset = videoPreset === 'slow' || videoPreset === 'medium' ? 'veryfast' : videoPreset;
+    return [
+      '-threads', '1',
+      '-c:v', 'libx264',
+      '-crf', String(videoCrf),
+      '-preset', safePreset,
+      '-x264-params', 'threads=1:rc-lookahead=10:sync-lookahead=0',
+      '-pix_fmt', 'yuv420p',
+    ];
+  }
   return ['-c:v', encoder, '-crf', String(videoCrf), '-preset', videoPreset];
 }

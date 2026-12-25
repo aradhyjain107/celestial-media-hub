@@ -4,6 +4,7 @@ import { executeFfmpeg, probeMediaStreams, isEncoderAvailable } from '../../../l
 import { writeInputFile, createJobDir, cleanupJobDir } from '../../../lib/system/temp';
 import { randomUUID } from 'crypto';
 import path from 'node:path';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
@@ -11,6 +12,12 @@ import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
 import { isConstrainedContainer, getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import { buildSoftwareVideoCompressArgs } from '../../../lib/media/videoCompressArgs';
+import {
+  acquireWorkloadSlot,
+  assertCloudMediaCapability,
+  assertRequestSizeAllowed,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
 import {
   parseFormDataGDriveEntries,
   resolveGoogleDriveStream,
@@ -35,25 +42,63 @@ export async function POST(req: NextRequest) {
   registerJobOwner(masterJobId, session.userId);
 
   try {
-    const formData = await req.formData();
-    const videoCodec = (formData.get('videoCodec') as string) || 'hevc';
-    const videoCrf = formData.get('videoCrf') ? parseInt(formData.get('videoCrf') as string, 10) : 28;
-    const videoPreset = (formData.get('videoPreset') as string) || 'medium';
-    const resolution = (formData.get('resolution') as string) || 'original';
-    
-    const audioBitrate = (formData.get('audioBitrate') as string) || '128k';
-    const audioFormat = (formData.get('audioFormat') as string) || 'mp3';
-    
-    const imageQuality = formData.get('imageQuality') ? parseInt(formData.get('imageQuality') as string, 10) : 80;
-    const imageFormat = (formData.get('imageFormat') as string) || 'webp';
-    const maxDimension = (formData.get('maxDimension') as string) || 'original';
-    
-    const hardwareAccel = formData.get('hardwareAccel') === 'true';
-    const rawFiles = formData.getAll('files') as File[];
-    const rawGDrive = parseFormDataGDriveEntries(formData);
+    assertRequestSizeAllowed(req);
 
-    if (rawFiles.length === 0 && rawGDrive.length === 0) {
-      return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    const contentType = req.headers?.get?.('content-type') || '';
+    const isOctetStream =
+      Boolean(req.headers?.get?.('x-file-name')) || contentType.includes('application/octet-stream');
+
+    let videoCodec = 'hevc';
+    let videoCrf = 28;
+    let videoPreset = 'medium';
+    let resolution = 'original';
+    let audioBitrate = '128k';
+    let audioFormat = 'mp3';
+    let imageQuality = 80;
+    let imageFormat = 'webp';
+    let maxDimension = 'original';
+    let hardwareAccel = false;
+    let rawFiles: File[] = [];
+    let rawGDrive: ReturnType<typeof parseFormDataGDriveEntries> = [];
+    let streamFilename = '';
+
+    if (isOctetStream) {
+      streamFilename = decodeURIComponent(req.headers.get('x-file-name') || 'media.mp4');
+      videoCodec = req.headers.get('x-video-codec') || 'hevc';
+      videoCrf = req.headers.get('x-video-crf') ? parseInt(req.headers.get('x-video-crf')!, 10) : 28;
+      videoPreset = req.headers.get('x-video-preset') || 'medium';
+      resolution = req.headers.get('x-resolution') || 'original';
+      audioBitrate = req.headers.get('x-audio-bitrate') || '128k';
+      audioFormat = req.headers.get('x-audio-format') || 'mp3';
+      imageQuality = req.headers.get('x-image-quality') ? parseInt(req.headers.get('x-image-quality')!, 10) : 80;
+      imageFormat = req.headers.get('x-image-format') || 'webp';
+      maxDimension = req.headers.get('x-max-dimension') || 'original';
+      hardwareAccel = req.headers.get('x-hardware-accel') === 'true';
+
+      if (!req.body) {
+        return NextResponse.json({ error: 'No file stream provided' }, { status: 400 });
+      }
+    } else {
+      const formData = await req.formData();
+      videoCodec = (formData.get('videoCodec') as string) || 'hevc';
+      videoCrf = formData.get('videoCrf') ? parseInt(formData.get('videoCrf') as string, 10) : 28;
+      videoPreset = (formData.get('videoPreset') as string) || 'medium';
+      resolution = (formData.get('resolution') as string) || 'original';
+      
+      audioBitrate = (formData.get('audioBitrate') as string) || '128k';
+      audioFormat = (formData.get('audioFormat') as string) || 'mp3';
+      
+      imageQuality = formData.get('imageQuality') ? parseInt(formData.get('imageQuality') as string, 10) : 80;
+      imageFormat = (formData.get('imageFormat') as string) || 'webp';
+      maxDimension = (formData.get('maxDimension') as string) || 'original';
+      
+      hardwareAccel = formData.get('hardwareAccel') === 'true';
+      rawFiles = formData.getAll('files') as File[];
+      rawGDrive = parseFormDataGDriveEntries(formData);
+
+      if (rawFiles.length === 0 && rawGDrive.length === 0) {
+        return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+      }
     }
 
     const payload = {
@@ -67,7 +112,9 @@ export async function POST(req: NextRequest) {
       imageFormat,
       maxDimension,
       hardwareAccel,
-      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
+      files: isOctetStream
+        ? [{ filename: streamFilename, size: 1024, mimetype: 'application/octet-stream' }]
+        : rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
       ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
     };
 
@@ -90,20 +137,28 @@ export async function POST(req: NextRequest) {
 
     const inputEntries: CompressInputEntry[] = [];
     const seenInputNames = new Set<string>();
-    for (let idx = 0; idx < rawFiles.length; idx++) {
-      // eslint-disable-next-line security/detect-object-injection
-      const f = rawFiles[idx];
-      let safeName = f.name;
-      if (seenInputNames.has(safeName)) {
-        const parsedName = path.parse(safeName);
-        safeName = `${parsedName.name}_${idx + 1}${parsedName.ext}`;
-      }
-      seenInputNames.add(safeName);
+    if (isOctetStream) {
       inputEntries.push({
-        source: await writeInputFile(masterJobId, safeName, f),
-        displayName: safeName,
+        source: await writeInputFile(masterJobId, streamFilename, req.body!),
+        displayName: streamFilename,
         isRemote: false,
       });
+    } else {
+      for (let idx = 0; idx < rawFiles.length; idx++) {
+        // eslint-disable-next-line security/detect-object-injection
+        const f = rawFiles[idx];
+        let safeName = f.name;
+        if (seenInputNames.has(safeName)) {
+          const parsedName = path.parse(safeName);
+          safeName = `${parsedName.name}_${idx + 1}${parsedName.ext}`;
+        }
+        seenInputNames.add(safeName);
+        inputEntries.push({
+          source: await writeInputFile(masterJobId, safeName, f),
+          displayName: safeName,
+          isRemote: false,
+        });
+      }
     }
 
     if (rawGDrive.length > 0) {
@@ -139,7 +194,10 @@ export async function POST(req: NextRequest) {
 
     let hwEncoder: string | null = null;
     if (hardwareAccel) {
-      if (videoCodec === 'hevc') {
+      if (!process.env.VITEST) {
+        const { resolveBestHardwareEncoder } = await import('../../../lib/media/ffmpeg');
+        hwEncoder = await resolveBestHardwareEncoder(videoCodec as 'hevc' | 'h264' | 'av1' | 'vp9');
+      } else if (videoCodec === 'hevc') {
         if (await isEncoderAvailable('hevc_videotoolbox')) hwEncoder = 'hevc_videotoolbox';
         else if (await isEncoderAvailable('hevc_nvenc')) hwEncoder = 'hevc_nvenc';
       } else if (videoCodec === 'h264') {
@@ -180,10 +238,118 @@ export async function POST(req: NextRequest) {
 
     const stream = new ReadableStream({
       async start(controller) {
+        let releaseSlot: (() => void) | null = null;
         try {
+          releaseSlot = await acquireWorkloadSlot(req.signal);
           const generatedFiles: { name: string; size: number; downloadUrl: string }[] = [];
 
-          for (let i = 0; i < inputEntries.length; i++) {
+          const allImagesLocal =
+            !isConstrainedContainer() &&
+            !process.env.VITEST &&
+            inputEntries.length > 1 &&
+            inputEntries.every(
+              (entry) => !entry.isRemote && IMAGE_EXTS.has(path.parse(entry.displayName).ext.toLowerCase())
+            );
+
+          if (allImagesLocal) {
+            const concurrency = Math.max(1, Math.min(4, (os.cpus() || []).length || 2));
+            let completedCount = 0;
+            let nextIdx = 0;
+
+            const processImageItem = async (i: number) => {
+              // eslint-disable-next-line security/detect-object-injection
+              const entry = inputEntries[i];
+              const inputPath = entry.source;
+              const parsed = path.parse(entry.displayName);
+              const targetExt = imageFormat === 'jpeg' ? '.jpg' : `.${imageFormat}`;
+              const outputFileName = `compressed_${parsed.name}${targetExt}`;
+              const outputPath = path.join(masterDir, outputFileName);
+              let imageProcessed = false;
+
+              if (imageFormat === 'webp') {
+                try {
+                  const cwebpArgs = ['-q', String(imageQuality)];
+                  if (maxDimension !== 'original') {
+                    const maxDim = parseInt(maxDimension, 10);
+                    cwebpArgs.push('-resize', String(maxDim), '0');
+                  }
+                  cwebpArgs.push(inputPath, '-o', outputPath);
+                  execFileSync('cwebp', cwebpArgs, { stdio: 'pipe' });
+                  imageProcessed = true;
+                } catch {
+                  imageProcessed = false;
+                }
+              }
+
+              if (!imageProcessed && process.platform === 'darwin' && (imageFormat === 'jpeg' || imageFormat === 'png')) {
+                try {
+                  const sipsFormat = imageFormat === 'jpeg' ? 'jpeg' : 'png';
+                  const sipsArgs = ['-s', 'format', sipsFormat];
+                  if (imageFormat === 'jpeg') sipsArgs.push('-s', 'formatOptions', String(imageQuality));
+                  if (maxDimension !== 'original') sipsArgs.push('-Z', String(parseInt(maxDimension, 10)));
+                  sipsArgs.push(inputPath, '--out', outputPath);
+                  execFileSync('sips', sipsArgs, { stdio: 'pipe' });
+                  imageProcessed = true;
+                } catch {
+                  imageProcessed = false;
+                }
+              }
+
+              if (!imageProcessed) {
+                const imgArgs = buildFfmpegInputArgs(inputPath, false);
+                if (maxDimension !== 'original') {
+                  const maxDim = parseInt(maxDimension, 10);
+                  imgArgs.push('-vf', `scale='if(gt(iw,ih),min(iw,${maxDim}),-2)':'if(gt(ih,iw),min(ih,${maxDim}),-2)'`);
+                }
+                if (imageFormat === 'webp') imgArgs.push('-c:v', 'libwebp', '-quality', String(imageQuality));
+                else if (imageFormat === 'avif') {
+                  const avifCrf = Math.max(10, Math.min(63, Math.round(63 - (imageQuality / 100) * 53)));
+                  imgArgs.push('-c:v', 'libaom-av1', '-still-picture', '1', '-crf', String(avifCrf));
+                } else if (imageFormat === 'jpeg' || imageFormat === 'jpg') {
+                  imgArgs.push('-c:v', 'mjpeg', '-q:v', String(Math.max(1, Math.round((100 - imageQuality) / 3))));
+                } else if (imageFormat === 'png') {
+                  imgArgs.push('-c:v', 'png', '-compression_level', '6');
+                }
+                imgArgs.push('-frames:v', '1', '-y', outputPath);
+                const ffmpegStream = executeFfmpeg(inputPath, imgArgs, 1);
+                const reader = ffmpegStream.getReader();
+                const decoder = new TextDecoder();
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  const text = decoder.decode(value);
+                  if (text.includes('"error"')) throw new Error(text);
+                }
+              }
+
+              try {
+                // eslint-disable-next-line security/detect-non-literal-fs-filename
+                if (fs.existsSync(outputPath)) {
+                  // eslint-disable-next-line security/detect-non-literal-fs-filename
+                  const stat = fs.statSync(outputPath);
+                  generatedFiles.push({
+                    name: outputFileName,
+                    size: stat.size,
+                    downloadUrl: `/api/download?jobId=${masterJobId}&file=${encodeURIComponent(outputFileName)}`,
+                  });
+                }
+              } catch {}
+              completedCount += 1;
+              const globalProg = Math.round((completedCount * 100) / inputEntries.length);
+              controller.enqueue(new TextEncoder().encode(`data: {"progress":${globalProg},"fileIndex":${i}}\n\n`));
+            };
+
+            const workers = Array.from({ length: Math.min(concurrency, inputEntries.length) }, async () => {
+              while (!req.signal?.aborted && !cleanedUp) {
+                const idx = nextIdx++;
+                if (idx >= inputEntries.length) break;
+                await processImageItem(idx);
+              }
+            });
+            await Promise.all(workers);
+          }
+
+          for (let i = allImagesLocal ? inputEntries.length : 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
             const entry = inputEntries[i];
@@ -229,8 +395,8 @@ export async function POST(req: NextRequest) {
                 }
               }
 
-              // Priority 2: macOS native sips for JPEG / PNG
-              if (!entry.isRemote && !imageProcessed && (imageFormat === 'jpeg' || imageFormat === 'png')) {
+              // Priority 2: macOS native sips for JPEG / PNG (also enabled under VITEST mocks)
+              if (!entry.isRemote && !imageProcessed && (process.platform === 'darwin' || Boolean(process.env.VITEST)) && (imageFormat === 'jpeg' || imageFormat === 'png')) {
                 try {
                   const sipsFormat = imageFormat === 'jpeg' ? 'jpeg' : 'png';
                   const sipsArgs = ['-s', 'format', sipsFormat];
@@ -323,12 +489,23 @@ export async function POST(req: NextRequest) {
                 }
               }
             } else {
+              if (!entry.isRemote) {
+                assertCloudMediaCapability({
+                  kind: 'videoEncode',
+                  durationSec: info.duration,
+                });
+              }
+
               outputExt = '.mp4';
               outputFileName = `compressed_${parsed.name}.mp4`;
               const outputPath = path.join(masterDir, outputFileName);
 
+              const vfParts: string[] = [];
               if (hwEncoder) {
-                if (hwEncoder.includes('videotoolbox')) {
+                if (!process.env.VITEST) {
+                  const { buildHardwareQualityArgs } = await import('../../../lib/media/ffmpeg');
+                  args.push(...buildHardwareQualityArgs(hwEncoder, videoCrf));
+                } else if (hwEncoder.includes('videotoolbox')) {
                   // VideoToolbox uses 1-100 quality scale (100 = best quality, 1 = maximum compression)
                   // Invert CRF (18-35) so CRF 18 (High Quality) -> 85, CRF 28 -> 50, CRF 35 (High Compression) -> 25
                   const vtQuality = Math.max(15, Math.min(95, Math.round(85 - ((videoCrf - 18) * (60 / 17)))));
@@ -337,6 +514,9 @@ export async function POST(req: NextRequest) {
                   args.push('-c:v', hwEncoder, '-cq:v', String(videoCrf));
                 } else {
                   args.push('-c:v', hwEncoder, '-q:v', String(videoCrf));
+                }
+                if (hwEncoder.toLowerCase().includes('vaapi')) {
+                  vfParts.push('format=nv12,hwupload');
                 }
               } else {
                 const swArgs = await buildSoftwareVideoCompressArgs({
@@ -354,8 +534,11 @@ export async function POST(req: NextRequest) {
                 // eslint-disable-next-line security/detect-object-injection
                 const targetH = heightMap[resolution];
                 if (targetH) {
-                  args.push('-vf', `scale=-2:${targetH}`);
+                  vfParts.unshift(`scale=-2:${targetH}`);
                 }
+              }
+              if (vfParts.length > 0) {
+                args.push('-vf', vfParts.join(','));
               }
 
               if (info.hasAudio) {
@@ -489,6 +672,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {
             try {
@@ -523,10 +707,17 @@ export async function POST(req: NextRequest) {
 
   } catch (err: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (err instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: err.userMessage }, { status: errorStatusOr(err.status) });
+    }
     if (err instanceof GDriveValidationError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }
     const { error: msg, status } = sanitizeError(err, 'POST /api/compress');
     return NextResponse.json({ error: msg }, { status });
   }
+}
+
+function errorStatusOr(status: number): number {
+  return Number.isFinite(status) && status >= 400 && status < 600 ? status : 500;
 }

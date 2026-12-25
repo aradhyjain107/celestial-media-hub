@@ -50,16 +50,22 @@ const FORMAT_OPTIONS: OptionItem<string>[] = [
 
 import { useJob } from '../../context/GlobalJobContext';
 
+function buildFallbackWaveform(bars = 320): WaveformResult {
+  return {
+    left: Float32Array.from({ length: bars }, (_, i) => 0.22 + 0.35 * Math.abs(Math.sin(i * 0.17))),
+  };
+}
+
 export default function AudioTrimmerPage() {
   const fadeInId = useId();
   const fadeOutId = useId();
   const crossfadeId = useId();
   const shouldReduceMotion = Boolean(useReducedMotion());
   const sessionToken = useSessionToken();
-  const { jobState, startJob, updateJob, clearJob } = useJob('trimmer');
+  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('trimmer');
 
   const [mode, setMode] = useState<TrimmerMode>(() => jobState?.options?.mode ?? 'TRIM');
-  const [selectedFormat, setSelectedFormat] = useState<string>('mp3');
+  const [selectedFormat, setSelectedFormat] = useState<string>(() => jobState?.options?.selectedFormat ?? 'mp3');
   const [files, setFiles] = useState<File[]>(() => jobState?.files ?? []);
   const [audioUrl, setAudioUrl] = useState<string>(() => jobState?.options?.audioUrl ?? '');
   const [waveform, setWaveform] = useState<WaveformResult | null>(() => jobState?.options?.waveform ?? null);
@@ -85,10 +91,10 @@ export default function AudioTrimmerPage() {
     if (!processing) {
       updateJob({
         files,
-        options: { mode, audioUrl, duration, currentTime, trimStart, trimEnd, fadeIn, fadeOut, crossfade, zoom, waveform },
+        options: { mode, selectedFormat, audioUrl, duration, currentTime, trimStart, trimEnd, fadeIn, fadeOut, crossfade, zoom, waveform },
       });
     }
-  }, [files, mode, audioUrl, duration, currentTime, trimStart, trimEnd, fadeIn, fadeOut, crossfade, zoom, waveform, processing, updateJob]);
+  }, [files, mode, selectedFormat, audioUrl, duration, currentTime, trimStart, trimEnd, fadeIn, fadeOut, crossfade, zoom, waveform, processing, updateJob]);
 
   // Clean up blob URL on unmount or audioUrl change
   useEffect(() => {
@@ -107,20 +113,34 @@ export default function AudioTrimmerPage() {
       if (audioUrl && audioUrl.startsWith('blob:')) URL.revokeObjectURL(audioUrl);
       const url = URL.createObjectURL(file);
       setAudioUrl(url);
+      // Always paint an immediate placeholder waveform so large/unsupported files never render a blank canvas
+      setWaveform(buildFallbackWaveform(320));
       updateJob({ statusText: `LOADED: ${file.name}` });
-      const buffer = await readFileAsArrayBuffer(file);
-      // Use a temporary Audio element to get duration (needed before waveform)
+
       const tempAudio = new Audio(url);
-      tempAudio.addEventListener('loadedmetadata', async () => {
-        const dur = tempAudio.duration;
-        setDuration(dur);
-        setTrimEnd(dur);
-        // Approximate window size as canvas width
-        const canvasWidth = 800; 
-        const result = await generateWaveform(buffer, canvasWidth);
-        setWaveform(result);
+      const onLoaded = async () => {
+        const dur = Number.isFinite(tempAudio.duration) && tempAudio.duration > 0 ? tempAudio.duration : 0;
+        if (dur > 0) {
+          setDuration(dur);
+          setTrimEnd(dur);
+        }
+        // Only decode full PCM into browser RAM when file <= 50 MB
+        if (file.size <= 50 * 1024 * 1024) {
+          try {
+            const buffer = await readFileAsArrayBuffer(file);
+            const canvasWidth = 800;
+            const result = await generateWaveform(buffer, canvasWidth);
+            setWaveform(result);
+          } catch {
+            // Keep resilient placeholder waveform for codecs browsers cannot decode
+          }
+        }
         tempAudio.remove();
-      });
+      };
+      tempAudio.addEventListener('loadedmetadata', onLoaded, { once: true });
+      tempAudio.addEventListener('error', () => {
+        tempAudio.remove();
+      }, { once: true });
     } else {
       // MERGE mode: deduplicate incoming files by name & size
       const uniqueSelected = selected.filter(s => !files.some(f => f.name === s.name && f.size === s.size));
@@ -240,6 +260,7 @@ export default function AudioTrimmerPage() {
     }
     appendFilesAndGDriveToFormData(formData, files);
 
+    const abortController = new AbortController();
     try {
       updateJob({
         status: 'processing',
@@ -250,6 +271,7 @@ export default function AudioTrimmerPage() {
       const res = await authenticatedFetch('/api/audio-trim', {
         method: 'POST',
         body: formData,
+        signal: abortController.signal,
       });
 
       if (!res.ok || !res.body) {
@@ -259,8 +281,9 @@ export default function AudioTrimmerPage() {
         return;
       }
       
-      startJob(res);
+      startJob(res, abortController);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       updateJob({ status: 'error', statusText: `ERROR: ${err.message || 'Request failed'}` });
     }
   };
@@ -511,12 +534,68 @@ export default function AudioTrimmerPage() {
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   {files.map((f, idx) => (
-                    <div key={idx} className="mono-data" data-testid="merge-file-item" style={{ padding: '4px 0', borderBottom: '1px solid rgba(42,42,42,0.5)' }}>
-                      {f.name}
-                      {isGDriveVirtualFile(f) && (
-                        <span style={{ color: 'var(--accent)', marginLeft: '6px', fontSize: '0.625rem', fontWeight: 700 }}>
-                          [GDRIVE]
-                        </span>
+                    <div
+                      key={`${f.name}-${f.size}-${idx}`}
+                      className="mono-data"
+                      data-testid="merge-file-item"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '6px',
+                        padding: '4px 0',
+                        borderBottom: '1px solid rgba(42,42,42,0.5)',
+                      }}
+                    >
+                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {f.name}
+                        {isGDriveVirtualFile(f) && (
+                          <span style={{ color: 'var(--accent)', marginLeft: '6px', fontSize: '0.625rem', fontWeight: 700 }}>
+                            [GDRIVE]
+                          </span>
+                        )}
+                      </span>
+                      {!processing && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => setFiles(prev => {
+                              if (idx === 0) return prev;
+                              const next = [...prev];
+                              const moved = next.splice(idx, 1)[0];
+                              next.splice(idx - 1, 0, moved);
+                              return next;
+                            })}
+                            aria-label={`Move ${f.name} up`}
+                            style={{ background: 'transparent', border: 'none', color: idx === 0 ? 'rgba(255,255,255,0.2)' : 'var(--text-muted)', cursor: idx === 0 ? 'not-allowed' : 'pointer', padding: '0 3px' }}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === files.length - 1}
+                            onClick={() => setFiles(prev => {
+                              if (idx >= prev.length - 1) return prev;
+                              const next = [...prev];
+                              const moved = next.splice(idx, 1)[0];
+                              next.splice(idx + 1, 0, moved);
+                              return next;
+                            })}
+                            aria-label={`Move ${f.name} down`}
+                            style={{ background: 'transparent', border: 'none', color: idx === files.length - 1 ? 'rgba(255,255,255,0.2)' : 'var(--text-muted)', cursor: idx === files.length - 1 ? 'not-allowed' : 'pointer', padding: '0 3px' }}
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFiles(prev => prev.filter((_, i) => i !== idx))}
+                            aria-label={`Remove ${f.name}`}
+                            style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '0 4px' }}
+                          >
+                            ×
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -556,10 +635,36 @@ export default function AudioTrimmerPage() {
           <div className="progress-meta">
             <span className="tiny-label">{statusText}</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              {processing && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '3px',
+                    padding: '2px 8px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
               {jobState?.status === 'complete' && jobState?.downloadUrl && (
                 <a
                   href={appendAuthToken(jobState.downloadUrl, sessionToken)}
-                  download={files[0] ? `trimmed_${files[0].name}` : 'trimmed_audio.mp3'}
+                  download={(() => {
+                    const ext = selectedFormat.toLowerCase();
+                    if (mode === 'MERGE') return `merged_audio.${ext}`;
+                    const rawName = files[0]?.name || 'audio';
+                    const dotIdx = rawName.lastIndexOf('.');
+                    const stem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName;
+                    return `trimmed_${stem}.${ext}`;
+                  })()}
                   data-testid="download-btn"
                   className="mono-data"
                   style={{

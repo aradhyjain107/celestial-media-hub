@@ -23,7 +23,7 @@ src/
   ├── lib/
   │   ├── media/         # ffmpeg.ts, ytdlp.ts, remuxDecision.ts, pdfRasterizer.ts, engine/
   │   ├── security/      # auth.ts, clientAuth.ts, jwt.ts, ratelimit.ts, errors.ts, safeFetch.ts
-  │   ├── system/        # env.ts, temp.ts, hardwareProfiler.ts, serverHardwareProfiler.ts
+  │   ├── system/        # env.ts, temp.ts, workloadGovernor.ts, hardwareProfiler.ts, serverHardwareProfiler.ts
   │   └── utils/         # archive.ts, filename.ts, qrcode.ts, useCursorGlow.ts
   ├── schemas/           # Zod input validation schemas per route
   └── middleware.ts      # Edge CORS, Fetch Metadata isolation, sliding-window rate limiter, JWT auth guard
@@ -42,6 +42,7 @@ tests/
 - Dev server: `npm run dev` (serves on `http://localhost:3000`)
 - Typecheck: `npx tsc --noEmit` *(run `npm run build` first if `.next/types` has not been generated yet)*
 - Lint: `npm run lint`
+- Secret & PII scan: `npm run check:secrets`
 - Unit + Security + E2E suite: `npm test` (Vitest) or `npx vitest run tests/security`
 - Production build: `JWT_SECRET="build-time-only-jwt-secret-min-32-chars-ok" npm run build` (PowerShell: `$env:JWT_SECRET="build-time-only-jwt-secret-min-32-chars-ok"; npm run build`)
 - Docker container: `docker build -t celestial-media-hub . && docker run -p 7860:7860 celestial-media-hub`
@@ -59,3 +60,11 @@ tests/
 2. **Error sanitization**: Every API catch block and SSE error stream must use `sanitizeError` / `sanitizeSseError` from `src/lib/security/errors.ts`. Never leak stack traces, raw stderr, or host filesystem paths to clients.
 3. **BOLA & path traversal**: API jobs register ownership (`registerJobOwner` / `verifyJobOwnership`), and downloads sanitize filenames via `path.basename` + containment checks + RFC 6266 `Content-Disposition`.
 4. **Header stripping & SSRF**: `src/middleware.ts` strips spoofable `x-user-*` headers; YouTube/Instagram/Spotify/Turbo routes enforce strict protocol + domain allowlists.
+
+## Continuous Repo & Live Website Deployment Policy
+
+- **Every time you make a code change or fix a bug**, once verification passes (`npm run check:secrets`, `npm run lint`, `npm test`, `JWT_SECRET="build-time-only-jwt-secret-min-32-chars-ok" npm run build`, `npx tsc --noEmit`), you MUST automatically commit and push the change to `origin/main` so both the GitHub repository (`https://github.com/aradhyjain107/celestial-media-hub`) and the live hosted website (`https://celestial-media-hub.onrender.com`, auto-deployed from `main`, plus HF Space sync if configured) stay continuously up to date.
+- **Strict pre-push privacy & secret rules**:
+  - Never stage or commit `.env` / `.env.*` (other than `.env.example`), API keys, OAuth client secrets, JWT secrets, bearer tokens, private keys, cookie files, local `/Users/...` machine paths, or private personal information.
+  - Always run `npm run check:secrets` and review `git status` + `git diff --cached` before committing and pushing.
+  - If a local production server (`next start`) is running, rebuild/restart it so local preview matches; if `next dev` is running, verify `/api/health` returns `200 OK`.

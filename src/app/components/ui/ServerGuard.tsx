@@ -91,6 +91,7 @@ export function ServerGuard() {
     isMounted.current = true;
     ping(); // immediate first ping
     pingRef.current = setInterval(ping, PING_INTERVAL_MS);
+
     return () => {
       isMounted.current = false;
       if (pingRef.current) clearInterval(pingRef.current);
@@ -117,6 +118,7 @@ export function ServerGuard() {
         countdownRef.current = null;
       }
     }
+
     return () => {
       if (countdownRef.current) clearInterval(countdownRef.current);
     };
@@ -154,6 +156,12 @@ export function ServerGuard() {
   const secondsAgo = state.lastSeen
     ? Math.round((Date.now() - state.lastSeen.getTime()) / 1000)
     : null;
+
+  const isLocalhost = typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+  const healthDisplayUrl = typeof window !== 'undefined'
+    ? `${window.location.origin}/api/health`
+    : '/api/health';
 
   return (
     <dialog
@@ -212,42 +220,45 @@ export function ServerGuard() {
             FAULT REPORT
           </span>
           <p style={{ fontSize: '0.8125rem', color: 'var(--text-main)', lineHeight: 1.6, margin: 0 }}>
-            The Celestial dev server is not responding to health checks.
+            {isLocalhost
+              ? 'The Celestial dev server is not responding to health checks.'
+              : 'The cloud media container is waking up or recovering from a heavy workload. Auto-reconnecting...'}
             {secondsAgo !== null && (
               <span style={{ color: 'var(--text-muted)' }}> Last seen {secondsAgo}s ago.</span>
             )}
           </p>
         </div>
 
-        {/* Recovery commands */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <span style={{ fontSize: '0.625rem', letterSpacing: '0.08em', color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-            RECOVERY COMMANDS
-          </span>
-          <div style={{
-            background: 'rgba(0,0,0,0.5)',
-            border: '1px solid rgba(255,255,255,0.08)',
-            padding: '14px 16px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '6px',
-          }}>
-            {[
-              { label: 'Supervised (auto-restart)', cmd: 'npm run dev:supervised' },
-              { label: 'Quick restart', cmd: 'npm run dev:restart' },
-              { label: 'Fresh start', cmd: 'npm run dev' },
-            ].map(({ label, cmd }) => (
-              <div key={cmd} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                <span style={{ fontSize: '0.625rem', color: 'var(--text-muted)', letterSpacing: '0.06em' }}>
-                  {label.toUpperCase()}
-                </span>
-                <code style={{ fontSize: '0.75rem', color: 'var(--accent)', letterSpacing: '0.04em' }}>
-                  $ {cmd}
-                </code>
-              </div>
-            ))}
+        {/* Recovery commands (localhost only) */}
+        {isLocalhost && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <span style={{ fontSize: '0.625rem', letterSpacing: '0.08em', color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+              RECOVERY COMMANDS
+            </span>
+            <div style={{
+              background: 'rgba(0,0,0,0.5)',
+              border: '1px solid rgba(255,255,255,0.08)',
+              padding: '14px 16px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+            }}>
+              {[
+                { label: 'Development server', cmd: 'npm run dev' },
+                { label: 'Production server', cmd: 'npm start' },
+              ].map(({ label, cmd }) => (
+                <div key={cmd} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                  <span style={{ fontSize: '0.625rem', color: 'var(--text-muted)', letterSpacing: '0.06em' }}>
+                    {label.toUpperCase()}
+                  </span>
+                  <code style={{ fontSize: '0.75rem', color: 'var(--accent)', letterSpacing: '0.04em' }}>
+                    $ {cmd}
+                  </code>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Divider */}
         <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }} />
@@ -295,7 +306,7 @@ export function ServerGuard() {
 
         {/* Health URL hint */}
         <p style={{ fontSize: '0.6875rem', color: 'var(--text-dark)', margin: 0, letterSpacing: '0.04em' }}>
-          HEALTH ENDPOINT: <span style={{ color: 'var(--text-muted)' }}>http://localhost:3000/api/health</span>
+          HEALTH ENDPOINT: <span style={{ color: 'var(--text-muted)' }}>{healthDisplayUrl}</span>
         </p>
       </div>
     </dialog>

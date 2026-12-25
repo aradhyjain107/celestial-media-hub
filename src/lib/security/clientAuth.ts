@@ -174,10 +174,17 @@ export async function authenticatedFetch(
  */
 export function appendAuthToken(rawHref: string, tokenOverride?: string): string {
   if (!rawHref) return rawHref;
-  if (rawHref.includes('token=')) return rawHref;
-  const token = tokenOverride || getAuthTokenSync();
-  const sep = rawHref.includes('?') ? '&' : '?';
-  return `${rawHref}${sep}token=${encodeURIComponent(token)}`;
+  let result = rawHref;
+  if (!result.includes('token=')) {
+    const token = tokenOverride || getAuthTokenSync();
+    const sep = result.includes('?') ? '&' : '?';
+    result = `${result}${sep}token=${encodeURIComponent(token)}`;
+  }
+  if (result.includes('/api/download') && !result.includes('keep=')) {
+    const sep = result.includes('?') ? '&' : '?';
+    result = `${result}${sep}keep=1`;
+  }
+  return result;
 }
 
 /**

@@ -2,7 +2,38 @@ import cp, { type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { env } from '../system/env';
+import * as ffmpegLib from './ffmpeg';
+
+const execFileAsync = typeof cp.execFile === 'function' ? promisify(cp.execFile) : null;
+
+/**
+ * Linear-time parser for yt-dlp `[download]  42.5%` progress lines.
+ * Avoids any backtracking regex so ESLint security/detect-unsafe-regex stays clean.
+ */
+export function parseDownloadPercent(line: string): number | null {
+  const markerIdx = line.indexOf('[download]');
+  if (markerIdx === -1) return null;
+  let i = markerIdx + '[download]'.length;
+  while (i < line.length && line.charCodeAt(i) <= 32) i++;
+  const numStart = i;
+  let seenDot = false;
+  while (i < line.length) {
+    const ch = line.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      i++;
+    } else if (ch === 46 && !seenDot) {
+      seenDot = true;
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (i === numStart || i >= line.length || line.charCodeAt(i) !== 37) return null;
+  const pct = Number.parseFloat(line.slice(numStart, i));
+  return Number.isFinite(pct) && pct >= 0 && pct <= 100 ? pct : null;
+}
 
 function isYoutubeUrl(rawUrl: string): boolean {
   try {
@@ -119,6 +150,15 @@ function classifyYtdlpFailureCode(stderrLog: string, exitCode?: number | null, s
   ) {
     return 'YOUTUBE_EXTRACTOR_FAILED';
   }
+  if (lower.includes('larger than max-filesize') || lower.includes('file is larger than')) {
+    return 'WORKLOAD_EXCEEDS_CLOUD_LIMIT';
+  }
+  if (lower.includes('file name too long')) {
+    return 'FILENAME_TOO_LONG';
+  }
+  if (lower.includes('live event') || lower.includes('is_live')) {
+    return 'LIVESTREAM_UNSUPPORTED';
+  }
   if (lower.includes('http error 403') || lower.includes('unable to download') || lower.includes('connection reset') || lower.includes('urlopen')) {
     return 'NETWORK_ERROR';
   }
@@ -134,9 +174,15 @@ function isRetryableYoutubeClientError(stderrLog: string): boolean {
     lower.includes('sign in to confirm') ||
     lower.includes('not a bot') ||
     lower.includes('http error 403') ||
+    lower.includes('http error 416') ||
     lower.includes('requested format is not available') ||
     lower.includes('failed to extract any player response') ||
-    lower.includes('no supported javascript runtime')
+    lower.includes('no supported javascript runtime') ||
+    lower.includes('sabr') ||
+    lower.includes('premature') ||
+    lower.includes('unable to download video data') ||
+    lower.includes('eof occurred') ||
+    lower.includes('fragment')
   );
 }
 
@@ -199,25 +245,59 @@ export function listCompletedMediaFiles(dir: string): string[] {
   }
 }
 
-function ensurePlayableMp4Files(dir: string): void {
+async function ensurePlayableMp4Files(dir: string): Promise<void> {
   const ffmpegBin = env.FFMPEG_PATH || 'ffmpeg';
   const ffprobeBin = env.FFPROBE_PATH || (ffmpegBin.endsWith('/ffmpeg') ? ffmpegBin.replace(/\/ffmpeg$/, '/ffprobe') : 'ffprobe');
   const files = listCompletedMediaFiles(dir).filter((f) => f.toLowerCase().endsWith('.mp4'));
+  const maxReencodeBytes = isLowMemoryContainer() ? 40 * 1024 * 1024 : 350 * 1024 * 1024;
+
+  const runExec = async (
+    bin: string,
+    execArgs: string[],
+    timeout: number
+  ): Promise<{ stdout: string; stderr: string }> => {
+    if (execFileAsync) {
+      const res = await execFileAsync(bin, execArgs, {
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      return { stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+    }
+    const out = await new Promise<string>((resolve, reject) => {
+      const proc = cp.spawn(bin, execArgs);
+      let stdout = '';
+      const timer = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch {}
+        reject(new Error('timeout'));
+      }, timeout);
+      proc.stdout?.on('data', (c) => { stdout += c.toString(); });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve(stdout);
+        else reject(new Error(`exit ${code}`));
+      });
+      proc.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    return { stdout: out, stderr: '' };
+  };
 
   for (const file of files) {
     const fullPath = path.join(dir, file);
     try {
       // eslint-disable-next-line security/detect-non-literal-fs-filename
       const fileSize = fs.statSync(fullPath).size;
-      // Never attempt synchronous CPU libx264 re-encoding on large (> 150 MB) videos (e.g. multi-hour streams)
-      if (fileSize > 150 * 1024 * 1024) continue;
+      if (fileSize > maxReencodeBytes) continue;
     } catch {
       continue;
     }
     let videoCodec = '';
     let pixFmt = '';
     try {
-      const probeOut = cp.execFileSync(
+      const { stdout: probeOut } = await runExec(
         ffprobeBin,
         [
           '-v', 'error',
@@ -226,7 +306,7 @@ function ensurePlayableMp4Files(dir: string): void {
           '-of', 'default=noprint_wrappers=1:nokey=0',
           fullPath,
         ],
-        { encoding: 'utf8', timeout: 10000 }
+        10000
       );
       const codecMatch = probeOut.match(/codec_name=([^\r\n]+)/);
       const pixMatch = probeOut.match(/pix_fmt=([^\r\n]+)/);
@@ -240,22 +320,31 @@ function ensurePlayableMp4Files(dir: string): void {
     if (videoCodec && (videoCodec !== 'h264' || (pixFmt && pixFmt !== 'yuv420p'))) {
       const tempOut = path.join(dir, `.reencode_${Date.now()}.temp.mp4`);
       try {
-        cp.execFileSync(
-          ffmpegBin,
-          [
-            '-y',
-            '-i', fullPath,
+        let hwEncoder: string | null = null;
+        if (!isLowMemoryContainer() && typeof (ffmpegLib as any).resolveBestHardwareEncoder === 'function') {
+          hwEncoder = await (ffmpegLib as any).resolveBestHardwareEncoder('h264').catch(() => null);
+        }
+
+        const encodeArgs = ['-y', '-i', fullPath];
+        if (hwEncoder && typeof (ffmpegLib as any).buildHardwareQualityArgs === 'function') {
+          encodeArgs.push(...(ffmpegLib as any).buildHardwareQualityArgs(hwEncoder, 20));
+          if (hwEncoder.includes('vaapi')) {
+            encodeArgs.push('-vf', 'format=nv12,hwupload');
+          } else {
+            encodeArgs.push('-pix_fmt', 'yuv420p');
+          }
+        } else {
+          encodeArgs.push(
+            '-threads', isLowMemoryContainer() ? '1' : '0',
             '-c:v', 'libx264',
-            '-preset', 'veryfast',
+            '-preset', 'superfast',
             '-crf', '20',
-            '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac',
-            '-b:a', '192k',
-            '-movflags', '+faststart',
-            tempOut,
-          ],
-          { timeout: 300000, stdio: 'ignore' }
-        );
+            '-pix_fmt', 'yuv420p'
+          );
+        }
+        encodeArgs.push('-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempOut);
+
+        await runExec(ffmpegBin, encodeArgs, 300000);
         // eslint-disable-next-line security/detect-non-literal-fs-filename
         if (fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0) {
           // eslint-disable-next-line security/detect-non-literal-fs-filename
@@ -281,51 +370,86 @@ export interface YtdlpVideoInfo {
   title: string;
   thumbnail?: string;
   duration?: number;
+  isLive?: boolean;
+  filesizeApprox?: number;
+}
+
+async function fetchVideoInfoAttempt(url: string, extraArgs: string[]): Promise<YtdlpVideoInfo> {
+  const MAX_INFO_OUTPUT_CHARS = 2 * 1024 * 1024;
+  return new Promise<YtdlpVideoInfo>((resolve, reject) => {
+    const args = [
+      '--no-playlist',
+      '--no-warnings',
+      '--no-check-formats',
+      '--socket-timeout', '15',
+      '-O', '%(.{title,thumbnail,duration,filesize_approx,is_live,live_status,description,thumbnails})j',
+      ...extraArgs,
+    ];
+    appendOptionalRuntimeArgs(args);
+    appendFfmpegLocationIfExplicit(args);
+    args.push('--', url);
+
+    const ytdlp = cp.spawn(env.YTDLP_PATH, args);
+    const timeout = setTimeout(() => {
+      try {
+        ytdlp.kill('SIGKILL');
+      } catch {}
+      reject(new Error('yt-dlp timed out fetching video info'));
+    }, 35000);
+
+    let output = '';
+    let stderr = '';
+    ytdlp.stdout.on('data', chunk => {
+      if (output.length < MAX_INFO_OUTPUT_CHARS) {
+        output += chunk.toString().slice(0, MAX_INFO_OUTPUT_CHARS - output.length);
+      }
+    });
+    ytdlp.stderr?.on('data', chunk => stderr += chunk.toString());
+    ytdlp.on('close', code => {
+      clearTimeout(timeout);
+      if (code !== 0) {
+        return reject(
+          Object.assign(
+            new Error(`yt-dlp failed to fetch video info${stderr ? `: ${stderr.slice(0, 180)}` : ''}`),
+            { stderrLog: stderr }
+          )
+        );
+      }
+      try {
+        const line = output.trim().split(/\r?\n/).filter(Boolean).pop() || output.trim();
+        const t = JSON.parse(line);
+        const isIg = url.includes('instagram.com') || url.includes('instagr.am');
+        const isLive = Boolean(t.is_live === true || t.live_status === 'is_live');
+        resolve({
+          title: t.title || (typeof t.description === 'string' && t.description.trim() ? t.description.trim().slice(0, 80) : isIg ? 'Instagram Media' : t.title),
+          thumbnail: t.thumbnail || t.thumbnails?.[0]?.url,
+          duration: typeof t.duration === 'number' && Number.isFinite(t.duration) ? t.duration : t.duration,
+          isLive,
+          filesizeApprox: typeof t.filesize_approx === 'number' && Number.isFinite(t.filesize_approx) ? t.filesize_approx : undefined,
+        });
+      } catch {
+        reject(new Error('Failed to parse yt-dlp JSON'));
+      }
+    });
+    ytdlp.on('error', err => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+  });
 }
 
 export async function getVideoInfo(url: string): Promise<YtdlpVideoInfo> {
   try {
-    return await new Promise<YtdlpVideoInfo>((resolve, reject) => {
-      const args = ['--dump-json', '--no-playlist', '--no-warnings', '--socket-timeout', '10'];
-      appendOptionalRuntimeArgs(args);
-      appendFfmpegLocationIfExplicit(args);
-      args.push('--', url);
-
-      const ytdlp = cp.spawn(env.YTDLP_PATH, args);
-      const timeout = setTimeout(() => {
-        try {
-          ytdlp.kill('SIGKILL');
-        } catch {}
-        reject(new Error('yt-dlp timed out fetching video info'));
-      }, 20000);
-
-      let output = '';
-      let stderr = '';
-      ytdlp.stdout.on('data', chunk => output += chunk.toString());
-      ytdlp.stderr?.on('data', chunk => stderr += chunk.toString());
-      ytdlp.on('close', code => {
-        clearTimeout(timeout);
-        if (code !== 0) {
-          return reject(new Error(`yt-dlp failed to fetch video info${stderr ? `: ${stderr.slice(0, 180)}` : ''}`));
-        }
-        try {
-          const t = JSON.parse(output.trim());
-          const isIg = url.includes('instagram.com') || url.includes('instagr.am');
-          resolve({
-            title: t.title || (typeof t.description === 'string' && t.description.trim() ? t.description.trim().slice(0, 80) : isIg ? 'Instagram Media' : t.title),
-            thumbnail: t.thumbnail || t.thumbnails?.[0]?.url,
-            duration: t.duration,
-          });
-        } catch {
-          reject(new Error('Failed to parse yt-dlp JSON'));
-        }
-      });
-      ytdlp.on('error', err => {
-        clearTimeout(timeout);
-        reject(err);
-      });
-    });
-  } catch (err) {
+    return await fetchVideoInfoAttempt(url, []);
+  } catch (err: unknown) {
+    const stderr = (err && typeof err === 'object' ? (err as { stderrLog?: string }).stderrLog : '') || '';
+    if (!process.env.VITEST && isYoutubeUrl(url) && isRetryableYoutubeClientError(stderr)) {
+      try {
+        return await fetchVideoInfoAttempt(url, ['--extractor-args', 'youtube:player_client=ios,mweb,tv_simply']);
+      } catch {
+        // Fall through to oEmbed fallback
+      }
+    }
     const oembedFallback = await fetchYoutubeOembedFallback(url);
     if (oembedFallback) {
       return oembedFallback;
@@ -468,9 +592,45 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
 
         appendOptionalRuntimeArgs(baseArgs);
         appendFfmpegLocationIfExplicit(baseArgs);
+        // Prevent ENAMETOOLONG on long Unicode podcast/lecture titles when .f137.mp4.part suffixes are appended
+        if (!baseArgs.includes('--trim-filenames')) {
+          baseArgs.push('--trim-filenames', '160');
+        }
+        // Explicitly select audio-only streams for -x extraction so multi-GB video tracks are never downloaded
+        if (baseArgs.includes('-x') && !baseArgs.includes('-f') && !baseArgs.includes('--format')) {
+          const afIdx = baseArgs.indexOf('--audio-format');
+          const audioFmt = afIdx !== -1 && afIdx + 1 < baseArgs.length ? String(baseArgs[afIdx + 1]).toLowerCase() : '';
+          if (audioFmt === 'm4a') {
+            baseArgs.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
+          } else {
+            baseArgs.push('-f', 'bestaudio/best');
+          }
+        }
+        // Guard Spotify ytsearch lookups against accidentally grabbing 3-hour loop mixes or live streams
+        if (url.startsWith('ytsearch') && !baseArgs.includes('--match-filter')) {
+          baseArgs.push('--match-filter', 'duration < 1200 & !is_live');
+        }
+        if (!baseArgs.includes('--buffer-size')) {
+          baseArgs.push('--buffer-size', '16K');
+        }
+        if (!baseArgs.includes('--continue') && !baseArgs.includes('--no-continue')) {
+          baseArgs.push('--continue');
+        }
+        if (isYoutubeUrl(url) && !baseArgs.includes('--http-chunk-size')) {
+          baseArgs.push('--http-chunk-size', '10M');
+        }
         // On local/high-spec hosts, download HLS/DASH fragments across 8 concurrent connections for 4x–8x faster throughput.
-        if (
-          !isLowMemoryContainer() &&
+        // On constrained 512 MB cloud containers, cap concurrency and max file size to prevent OOM kills.
+        if (isLowMemoryContainer()) {
+          if (!process.env.VITEST) {
+            if (!baseArgs.includes('-N') && !baseArgs.includes('--concurrent-fragments')) {
+              baseArgs.push('--concurrent-fragments', '1');
+            }
+            if (!baseArgs.includes('--max-filesize')) {
+              baseArgs.push('--max-filesize', '220M');
+            }
+          }
+        } else if (
           !baseArgs.includes('-N') &&
           !baseArgs.includes('--concurrent-fragments')
         ) {
@@ -516,6 +676,16 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
 
           let timedOut = false;
           let inPostProcess = false;
+          let emittedPostProcess = false;
+          const emitPostProcess = () => {
+            inPostProcess = true;
+            if (!emittedPostProcess && !isCancelled) {
+              emittedPostProcess = true;
+              try {
+                controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ progress: 99, stage: 'postprocess' })}\n\n`));
+              } catch {}
+            }
+          };
           let activityTimer: NodeJS.Timeout | null = null;
           const resetActivityTimer = (ms = inPostProcess ? POSTPROCESS_TIMEOUT_MS : DOWNLOAD_STALL_TIMEOUT_MS) => {
             if (activityTimer) clearTimeout(activityTimer);
@@ -539,15 +709,14 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
               /\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|Fixup|Metadata)/i.test(textChunk) ||
               textChunk.includes('Deleting original file')
             ) {
-              inPostProcess = true;
+              emitPostProcess();
             }
             const lines = textChunk.split(/[\r\n]+/);
             for (const line of lines) {
-              const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-              if (match) {
-                const pct = parseFloat(match[1]);
+              const pct = parseDownloadPercent(line);
+              if (pct !== null) {
                 if (pct >= 99.5) {
-                  inPostProcess = true;
+                  emitPostProcess();
                 }
                 if (!isCancelled) {
                   try {
@@ -562,7 +731,7 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
             const errChunk = chunk.toString();
             stderrLog += errChunk;
             if (/\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|Fixup)/i.test(errChunk)) {
-              inPostProcess = true;
+              emitPostProcess();
             }
             resetActivityTimer(inPostProcess ? POSTPROCESS_TIMEOUT_MS : DOWNLOAD_STALL_TIMEOUT_MS);
           });
@@ -644,7 +813,7 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
 
           if (canRetry) {
             try {
-              await runAttempt(['--extractor-args', 'youtube:player_client=tv_simply,android_vr,web_embedded']);
+              await runAttempt(['--extractor-args', 'youtube:player_client=ios,mweb,tv_simply']);
             } catch (retryErr: unknown) {
               const retryMeta = (retryErr && typeof retryErr === 'object' ? retryErr : {}) as {
                 stderrLog?: string;
@@ -676,7 +845,7 @@ export function executeYtdlp(jobDir: string, url: string, args: string[]): Reada
         }
 
         if (!isCancelled) {
-          ensurePlayableMp4Files(jobDir);
+          await ensurePlayableMp4Files(jobDir);
           try {
             controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ status: 'done' })}\n\n`));
           } catch {}

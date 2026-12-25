@@ -324,7 +324,8 @@ describe('Universal Converter Audio-to-Video (A2V) Unit Test Suite', () => {
       expect(fd.get('outputFormat')).toBe('mkv');
       expect(fd.get('audioSyncMode')).toBe('loop-video');
       expect(fd.get('videoStartTime')).not.toBeNull();
-      expect(fd.get('videoEndTime')).not.toBeNull();
+      // videoEndTime is intentionally omitted when untrimmed (0) so FFmpeg uses full companion video duration
+      expect(fd.get('videoEndTime')).toBeNull();
     });
   });
 

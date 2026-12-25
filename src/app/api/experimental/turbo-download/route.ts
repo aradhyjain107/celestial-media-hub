@@ -80,14 +80,24 @@ export async function GET(req: NextRequest) {
     console.log('[TURBO] Extracting metadata for:', url);
     const metadata = await extractor.getMetadata(url);
 
-    // Resilient selection logic: sort by quality and pick the top one
+    // Resilient selection logic: prefer H.264/AAC for native fMP4 muxing, then sort by bitrate
     const videoStreams = metadata.streams
       .filter(s => s.type === 'video')
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      .sort((a, b) => {
+        const aAvc = (a.vcodec || '').toLowerCase().startsWith('avc1') ? 1 : 0;
+        const bAvc = (b.vcodec || '').toLowerCase().startsWith('avc1') ? 1 : 0;
+        if (bAvc !== aAvc) return bAvc - aAvc;
+        return (b.bitrate || 0) - (a.bitrate || 0);
+      });
     
     const audioStreams = metadata.streams
       .filter(s => s.type === 'audio')
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      .sort((a, b) => {
+        const aAac = (a.acodec || '').toLowerCase().startsWith('mp4a') || (a.acodec || '').toLowerCase() === 'aac' ? 1 : 0;
+        const bAac = (b.acodec || '').toLowerCase().startsWith('mp4a') || (b.acodec || '').toLowerCase() === 'aac' ? 1 : 0;
+        if (bAac !== aAac) return bAac - aAac;
+        return (b.bitrate || 0) - (a.bitrate || 0);
+      });
 
     const videoStream = videoStreams[0];
     const audioStream = audioStreams[0];
@@ -100,8 +110,8 @@ export async function GET(req: NextRequest) {
     console.log(`[TURBO] Selected: Video (${videoStream.quality}), Audio (${audioStream.quality})`);
 
     const muxedStream = streamer.mux([
-      { url: videoStream.url, type: 'video', contentLength: videoStream.contentLength },
-      { url: audioStream.url, type: 'audio', contentLength: audioStream.contentLength }
+      { url: videoStream.url, type: 'video', contentLength: videoStream.contentLength, vcodec: videoStream.vcodec },
+      { url: audioStream.url, type: 'audio', contentLength: audioStream.contentLength, acodec: audioStream.acodec }
     ], {
       outputFormat: 'mp4'
     });

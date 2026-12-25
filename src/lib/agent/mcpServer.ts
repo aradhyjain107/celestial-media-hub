@@ -1,6 +1,7 @@
 import { STUDIO_TOOLS, getSiteIdentity, getSiteUrl, renderLlmsTxt } from './siteContent';
 import { buildOpenApiSpec } from './openapiSpec';
 import { getServerHardwareProfile } from '../system/serverHardwareProfiler';
+import { readMemoryTelemetry } from '../system/workloadGovernor';
 
 export const SUPPORTED_MCP_PROTOCOLS = [
   '2025-11-25',
@@ -435,11 +436,16 @@ export async function handleMcpJsonRpc(
     }
 
     if (toolName === 'celestial_get_service_health') {
-      const memMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
+      const mem = readMemoryTelemetry();
+      const memWarn = mem.constrained
+        ? (mem.usageRatio > 0.82 || mem.rssMB > Math.round(mem.limitMB * 0.82))
+        : mem.rssMB > 1200;
       const payloadObj = {
-        status: memMB > 1200 ? 'degraded' : 'ok',
+        status: memWarn ? 'degraded' : 'ok',
         uptime: Math.round(process.uptime() * 10) / 10,
-        memoryMB: memMB,
+        memoryMB: mem.rssMB,
+        memoryLimitMB: mem.limitMB,
+        constrained: mem.constrained,
         nodeVersion: process.version,
         timestamp: new Date().toISOString(),
       };

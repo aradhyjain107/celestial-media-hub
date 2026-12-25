@@ -17,10 +17,10 @@ const FORMATS = ['mp3', 'm4a', 'wav'] as const;
 const QUALITIES = ['128', '192', '256', '320'] as const;
 
 import { useJob } from '../../context/GlobalJobContext';
-import { authenticatedFetch, appendAuthToken, getAuthTokenSync, useSessionToken } from '../../../lib/security/clientAuth';
+import { authenticatedFetch, appendAuthToken, ensureSessionToken, getAuthTokenSync, useSessionToken } from '../../../lib/security/clientAuth';
 
 export default function SpotifyConverter() {
-  const { jobState, startJob, updateJob, clearJob } = useJob('spotify');
+  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('spotify');
   const sessionToken = useSessionToken();
   const shouldReduceMotion = useReducedMotion();
   const urlInputId = useId();
@@ -189,7 +189,8 @@ export default function SpotifyConverter() {
         return;
       }
       const { jobId } = json;
-      const latestToken = getAuthTokenSync();
+      updateJob({ options: { jobId } });
+      const latestToken = await ensureSessionToken();
       const es = new EventSource(`${process.env.NEXT_PUBLIC_API_BASE_URL ?? ''}/api/spotify-convert?jobId=${jobId}&token=${encodeURIComponent(latestToken)}`);
       startJob(es);
     } catch (err: any) {
@@ -207,6 +208,7 @@ export default function SpotifyConverter() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          ...(jobState?.options?.jobId ? { jobId: jobState.options.jobId } : {}),
           trackId,
           trackName: targetTrack?.name,
           format,
@@ -865,6 +867,25 @@ export default function SpotifyConverter() {
           <div className="progress-meta">
             <span className="tiny-label">{statusText}</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              {status === 'PROCESSING' && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '3px',
+                    padding: '2px 8px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
               {status === 'COMPLETE' && jobState?.downloadUrl && (
                 <a
                   href={appendAuthToken(jobState.downloadUrl, sessionToken)}

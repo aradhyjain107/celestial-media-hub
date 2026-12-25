@@ -30,6 +30,7 @@ export interface DeviceHardwareProfile {
     nvenc: boolean;
     vaapi: boolean;
     qsv: boolean;
+    amf?: boolean;
   };
   tier: "TIER_1_ULTRA" | "TIER_2_PRO" | "TIER_3_BALANCED" | "TIER_4_ENTRY";
   tierLabel: string;
@@ -215,14 +216,15 @@ export async function getServerHardwareProfile(): Promise<DeviceHardwareProfile>
   }
 
   // Probe hardware video encoder availability
-  const [videoToolbox, nvenc, vaapi, qsv] = await Promise.all([
+  const [videoToolbox, nvenc, vaapi, qsv, amf] = await Promise.all([
     isEncoderAvailable("h264_videotoolbox").catch(() => false),
     isEncoderAvailable("h264_nvenc").catch(() => false),
     isEncoderAvailable("h264_vaapi").catch(() => false),
     isEncoderAvailable("h264_qsv").catch(() => false),
+    isEncoderAvailable("h264_amf").catch(() => false),
   ]);
 
-  const hasHwAccel = videoToolbox || nvenc || vaapi || qsv;
+  const hasHwAccel = videoToolbox || nvenc || vaapi || qsv || amf;
 
   // Precision Tier Calculation
   let tier: DeviceHardwareProfile["tier"] = "TIER_3_BALANCED";
@@ -326,6 +328,7 @@ export async function getServerHardwareProfile(): Promise<DeviceHardwareProfile>
       nvenc,
       vaapi,
       qsv,
+      amf,
     },
     tier,
     tierLabel,

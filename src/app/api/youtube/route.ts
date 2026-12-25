@@ -9,6 +9,12 @@ import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
+import {
+  acquireWorkloadSlot,
+  assertCloudMediaCapability,
+  readMemoryTelemetry,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
 
 export const dynamic = 'force-dynamic';
 
@@ -84,7 +90,30 @@ export async function POST(req: NextRequest) {
     const { url, urls, format, quality, isPlaylist, selectedIndices } = validation.data;
     const batchList = urls && urls.length > 0 ? urls : [url];
     const isMultiUrlBatch = batchList.length > 1;
-    
+
+    if (!process.env.VITEST && readMemoryTelemetry().constrained) {
+      assertCloudMediaCapability({
+        kind: 'youtube',
+        batchCount: isPlaylist && !isMultiUrlBatch && selectedIndices?.length ? selectedIndices.length : batchList.length,
+        format,
+        quality,
+      });
+      if (!isMultiUrlBatch && !isPlaylist) {
+        try {
+          const info = await getVideoInfo(url);
+          assertCloudMediaCapability({
+            kind: 'youtube',
+            durationSec: typeof info.duration === 'number' ? info.duration : undefined,
+            isLive: info.isLive,
+            format,
+            quality,
+          });
+        } catch (infoErr) {
+          if (infoErr instanceof WorkloadLimitError) throw infoErr;
+        }
+      }
+    }
+
     const masterDir = createJobDir(masterJobId);
     try {
       tempManager.markJobActive?.(masterJobId);
@@ -157,6 +186,7 @@ export async function POST(req: NextRequest) {
 
     const stream = new ReadableStream({
       async start(controller) {
+        let releaseSlot: (() => void) | null = null;
         try {
           // Immediately flush SSE headers and keep Cloudflare/Render connections alive while yt-dlp warms up.
           controller.enqueue(new TextEncoder().encode(': connected\n\n'));
@@ -174,6 +204,8 @@ export async function POST(req: NextRequest) {
           if (typeof heartbeatTimer.unref === 'function') {
             heartbeatTimer.unref();
           }
+
+          releaseSlot = await acquireWorkloadSlot(req.signal);
 
           let lastError: unknown = null;
           let idx = -1;
@@ -193,6 +225,7 @@ export async function POST(req: NextRequest) {
               return;
             }
             const decoder = new TextDecoder();
+            let lineBuffer = '';
             
             try {
               while (true) {
@@ -201,12 +234,18 @@ export async function POST(req: NextRequest) {
                 if (done) break;
                 if (req.signal?.aborted || cleanedUp) break;
                 
-                const text = decoder.decode(value);
-                const messages = text.split('\n\n').filter(Boolean);
+                lineBuffer += decoder.decode(value, { stream: true });
+                const messages = lineBuffer.split('\n\n');
+                lineBuffer = messages.pop() ?? '';
                 
                 for (const msg of messages) {
+                  if (!msg.trim()) continue;
                   if (msg.includes('"status":"done"')) continue;
                   if (msg.includes('"error"')) throw new Error(msg);
+                  if (msg.includes('"stage":"postprocess"')) {
+                    controller.enqueue(new TextEncoder().encode('data: {"progress":99,"stage":"postprocess"}\n\n'));
+                    continue;
+                  }
                   
                   // eslint-disable-next-line security/detect-unsafe-regex
                   const match = msg.match(/"progress":(\d+(\.\d*)?)/);
@@ -217,6 +256,12 @@ export async function POST(req: NextRequest) {
                       : itemProg;
                     controller.enqueue(new TextEncoder().encode(`data: {"progress":${overallProg}}\n\n`));
                   }
+                }
+              }
+              if (lineBuffer.trim()) {
+                if (lineBuffer.includes('"error"')) throw new Error(lineBuffer);
+                if (lineBuffer.includes('"stage":"postprocess"')) {
+                  controller.enqueue(new TextEncoder().encode('data: {"progress":99,"stage":"postprocess"}\n\n'));
                 }
               }
             } catch (itemErr) {
@@ -290,6 +335,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          releaseSlot?.();
           try {
             tempManager.markJobInactive?.(masterJobId);
           } catch {}
@@ -319,6 +365,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (error instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: error.userMessage }, { status: error.status });
+    }
     const { error: msg, status } = sanitizeError(error, 'POST /api/youtube');
     return NextResponse.json({ error: msg }, { status });
   }

@@ -41,9 +41,10 @@ export interface JobState {
 }
 
 interface GlobalJobContextValue {
-  startJob: (toolId: string, source: Response | EventSource) => void;
+  startJob: (toolId: string, source: Response | EventSource, abortController?: AbortController) => void;
   updateJob: (toolId: string, patch: Partial<JobState>) => void;
   clearJob: (toolId: string) => void;
+  cancelJob: (toolId: string) => void;
   subscribe: (toolId: string, cb: () => void) => () => void;
   getSnapshot: (toolId: string) => JobState | null;
   hardwareProfile: HardwareProfile | null;
@@ -54,6 +55,7 @@ interface GlobalJobContextValue {
 const _store = new Map<string, JobState>();
 const _listeners = new Map<string, Set<() => void>>();
 const _trackedObjectUrls = new Set<string>();
+const _activeAbortHandles = new Map<string, { cancel: () => void }>();
 
 export function safeCreateObjectURL(object: any): string {
   if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
@@ -85,6 +87,10 @@ export function revokeAllObjectUrls(): void {
 }
 
 export function resetGlobalJobStore() {
+  _activeAbortHandles.forEach((h) => {
+    try { h.cancel(); } catch {}
+  });
+  _activeAbortHandles.clear();
   _store.clear();
   _listeners.clear();
   revokeAllObjectUrls();
@@ -157,8 +163,10 @@ const GlobalJobContext = createContext<GlobalJobContextValue | null>(null);
 
 
 export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
-  const startJob = useCallback((toolId: string, source: Response | EventSource) => {
+  const startJob = useCallback((toolId: string, source: Response | EventSource, abortController?: AbortController) => {
+    let cancelledByUser = false;
     const handlePayload = (parsed: any) => {
+      if (cancelledByUser) return;
       const patch: Partial<JobState> = {};
 
       if (parsed.strategy) {
@@ -171,7 +179,10 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
         patch.statusText = `[${label}] PROCESSING...`;
       }
 
-      if (typeof parsed.progress === 'number') {
+      if (parsed.stage === 'postprocess') {
+        patch.progress = typeof parsed.progress === 'number' ? parsed.progress : 99;
+        patch.statusText = 'FINALIZING & MUXING MEDIA...';
+      } else if (typeof parsed.progress === 'number') {
         const s = _store.get(toolId)?.strategy;
         const label = s === 'REMUX' ? 'REMUXING' : s ? `[${s}]` : 'PROCESSING';
         patch.progress = parsed.progress;
@@ -277,13 +288,21 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
         setJobState(toolId, { status: 'error', statusText: 'EMPTY RESPONSE' });
         return;
       }
+      _activeAbortHandles.set(toolId, {
+        cancel: () => {
+          cancelledByUser = true;
+          try { abortController?.abort(); } catch {}
+          try { void reader.cancel('Cancelled by user'); } catch {}
+        },
+      });
       const decoder = new TextDecoder();
       (async () => {
         let buffer = '';
         try {
           while (true) {
+            if (cancelledByUser) break;
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done || cancelledByUser) break;
             buffer += decoder.decode(value, { stream: true });
             const parts = buffer.split(/\r?\n\r?\n/);
             buffer = parts.pop() ?? '';
@@ -295,7 +314,7 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
               } catch (e) {}
             }
           }
-          if (buffer && buffer.trim().length > 0) {
+          if (!cancelledByUser && buffer && buffer.trim().length > 0) {
             const part = buffer.replace(/\r/g, '').trim();
             if (part.startsWith('data: ')) {
               try {
@@ -303,29 +322,47 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
               } catch (e) {}
             }
           }
-          const finalState = _store.get(toolId);
-          if (finalState?.status === 'processing') {
-            setJobState(toolId, { status: 'error', statusText: 'STREAM TERMINATED UNEXPECTEDLY' });
+          if (!cancelledByUser) {
+            const finalState = _store.get(toolId);
+            if (finalState?.status === 'processing') {
+              setJobState(toolId, { status: 'error', statusText: 'STREAM TERMINATED UNEXPECTEDLY' });
+            }
           }
         } catch (err) {
-          setJobState(toolId, { status: 'error', statusText: 'STREAM ERROR' });
+          if (!cancelledByUser) {
+            setJobState(toolId, { status: 'error', statusText: 'STREAM ERROR' });
+          }
+        } finally {
+          _activeAbortHandles.delete(toolId);
         }
       })();
     } else {
       // EventSource
+      _activeAbortHandles.set(toolId, {
+        cancel: () => {
+          cancelledByUser = true;
+          try { abortController?.abort(); } catch {}
+          try { source.close(); } catch {}
+        },
+      });
       source.onmessage = (e) => {
+        if (cancelledByUser) return;
         try {
           const parsed = JSON.parse(e.data);
           handlePayload(parsed);
           if (parsed.status === 'complete' || parsed.status === 'error') {
+            _activeAbortHandles.delete(toolId);
             source.close();
           }
         } catch (e) {}
       };
       source.onerror = () => {
-        const current = _store.get(toolId);
-        if (current?.status !== 'complete') {
-          setJobState(toolId, { status: 'error', statusText: 'EVENTSOURCE ERROR' });
+        _activeAbortHandles.delete(toolId);
+        if (!cancelledByUser) {
+          const current = _store.get(toolId);
+          if (current?.status !== 'complete') {
+            setJobState(toolId, { status: 'error', statusText: 'EVENTSOURCE ERROR' });
+          }
         }
         source.close();
       };
@@ -336,7 +373,25 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
     setJobState(toolId, patch);
   }, []);
 
+  const cancelJob = useCallback((toolId: string) => {
+    const handle = _activeAbortHandles.get(toolId);
+    if (handle) {
+      handle.cancel();
+      _activeAbortHandles.delete(toolId);
+    }
+    setJobState(toolId, {
+      status: 'idle',
+      progress: 0,
+      statusText: 'CANCELLED',
+    });
+  }, []);
+
   const clearJob = useCallback((toolId: string) => {
+    const handle = _activeAbortHandles.get(toolId);
+    if (handle) {
+      handle.cancel();
+      _activeAbortHandles.delete(toolId);
+    }
     const current = _store.get(toolId);
     if (current?.downloadUrl && current.downloadUrl.startsWith('blob:')) {
       safeRevokeObjectURL(current.downloadUrl);
@@ -400,7 +455,7 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <GlobalJobContext.Provider value={{ startJob, updateJob, clearJob, subscribe, getSnapshot, hardwareProfile }}>
+    <GlobalJobContext.Provider value={{ startJob, updateJob, clearJob, cancelJob, subscribe, getSnapshot, hardwareProfile }}>
       {children}
     </GlobalJobContext.Provider>
   );
@@ -426,8 +481,8 @@ export function useJob(toolId: string) {
   const ctx = useContext(GlobalJobContext);
   const jobState = useJobState(toolId);
 
-  const startJob = useCallback((source: Response | EventSource) => {
-    if (ctx) ctx.startJob(toolId, source);
+  const startJob = useCallback((source: Response | EventSource, abortController?: AbortController) => {
+    if (ctx) ctx.startJob(toolId, source, abortController);
   }, [ctx, toolId]);
 
   const updateJob = useCallback((patch: Partial<JobState>) => {
@@ -438,10 +493,15 @@ export function useJob(toolId: string) {
     if (ctx) ctx.clearJob(toolId);
   }, [ctx, toolId]);
 
+  const cancelJob = useCallback(() => {
+    if (ctx) ctx.cancelJob(toolId);
+  }, [ctx, toolId]);
+
   return {
     jobState,
     startJob,
     updateJob,
     clearJob,
+    cancelJob,
   };
 }

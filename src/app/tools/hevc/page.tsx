@@ -141,6 +141,7 @@ export default function UniversalCompressorPage() {
   // Video Parameters
   const [videoCodec, setVideoCodec] = useState<'hevc' | 'h264' | 'av1' | 'vp9'>('hevc');
   const [videoCrf, setVideoCrf] = useState<number>(28);
+  const [videoPreset, setVideoPreset] = useState<'ultrafast' | 'fast' | 'medium' | 'slow'>('fast');
   const [resolution, setResolution] = useState<'original' | '1080p' | '720p' | '480p'>('original');
 
   // Audio Parameters
@@ -153,14 +154,22 @@ export default function UniversalCompressorPage() {
   const [maxDimension, setMaxDimension] = useState<'original' | '3840' | '1920' | '1080' | '800'>('original');
 
   const [hardwareAccel, setHardwareAccel] = useState<boolean>(false);
+  const userToggledHwRef = useRef(false);
 
-  const { jobState, startJob, updateJob, clearJob } = useJob('hevc');
+  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('hevc');
   const hardwareProfile = useHardwareProfile();
   const currentBatchLimit = getMediaBatchLimit(hardwareProfile, activeTab, false);
   const status = jobState?.status || 'idle';
   const progress = jobState?.progress || 0;
   const statusText = jobState?.statusText || '';
   const downloadUrl = jobState?.downloadUrl || null;
+
+  // Auto-enable GPU hardware acceleration once on capable local workstations unless user toggled manually
+  useEffect(() => {
+    if (hardwareProfile?.isHardwareAccelerated === true && !userToggledHwRef.current) {
+      setHardwareAccel(true);
+    }
+  }, [hardwareProfile?.isHardwareAccelerated]);
 
   const handleFilesSelected = (newFiles: File[]) => {
     if (newFiles.length > 0) {
@@ -199,6 +208,7 @@ export default function UniversalCompressorPage() {
         keys: files.map(getFileKey),
         videoCodec,
         videoCrf,
+        videoPreset,
         resolution,
         audioBitrate,
         audioFormat,
@@ -207,7 +217,7 @@ export default function UniversalCompressorPage() {
         maxDimension,
         hardwareAccel,
       }),
-    [files, videoCodec, videoCrf, resolution, audioBitrate, audioFormat, imageQuality, imageFormat, maxDimension, hardwareAccel]
+    [files, videoCodec, videoCrf, videoPreset, resolution, audioBitrate, audioFormat, imageQuality, imageFormat, maxDimension, hardwareAccel]
   );
 
   // Probe real media duration & dimensions in the browser for immediate physics-accurate estimation
@@ -275,8 +285,11 @@ export default function UniversalCompressorPage() {
     const localFiles = files.filter(f => !isGDriveVirtualFile(f));
     if (localFiles.length === 0) return;
 
+    // Skip server dry-run double-uploads on constrained 512 MB cloud containers or large payloads > 80 MB;
+    // the browser metadata physics model handles these instantaneously with zero server RAM pressure.
+    if (hardwareProfile && hardwareProfile.memoryGB <= 1.5) return;
     const totalBytes = localFiles.reduce((acc, f) => acc + f.size, 0);
-    if (totalBytes > 4 * 1024 * 1024 * 1024) return;
+    if (totalBytes > 80 * 1024 * 1024) return;
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -292,6 +305,7 @@ export default function UniversalCompressorPage() {
             body: JSON.stringify({
               videoCodec,
               videoCrf,
+              videoPreset,
               resolution,
               audioBitrate,
               audioFormat,
@@ -369,6 +383,7 @@ export default function UniversalCompressorPage() {
     paramsSignature,
     videoCodec,
     videoCrf,
+    videoPreset,
     resolution,
     audioBitrate,
     audioFormat,
@@ -376,6 +391,7 @@ export default function UniversalCompressorPage() {
     imageFormat,
     maxDimension,
     hardwareAccel,
+    hardwareProfile,
   ]);
 
   const categoryCounts = useMemo(() => {
@@ -600,6 +616,7 @@ export default function UniversalCompressorPage() {
     const formData = new FormData();
     formData.append('videoCodec', videoCodec);
     formData.append('videoCrf', String(videoCrf));
+    formData.append('videoPreset', videoPreset);
     formData.append('resolution', resolution);
     formData.append('audioBitrate', audioBitrate);
     formData.append('audioFormat', audioFormat);
@@ -610,20 +627,45 @@ export default function UniversalCompressorPage() {
 
     appendFilesAndGDriveToFormData(formData, files);
 
+    const abortController = new AbortController();
     try {
       updateJob({
         status: 'processing',
         progress: 0,
         statusText: files.some(isGDriveVirtualFile)
           ? 'STREAMING GOOGLE DRIVE MEDIA...'
-          : (files[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING COMPRESSOR...'),
+          : (files[0]?.size > 50 * 1024 * 1024 ? 'STREAMING MEDIA TO COMPRESSOR...' : 'INITIALIZING COMPRESSOR...'),
       });
 
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
-      const res = await authenticatedFetch(`${apiBase}/api/compress`, {
-        method: 'POST',
-        body: formData,
-      });
+      const isLargeSingleLocalFile =
+        files.length === 1 && !isGDriveVirtualFile(files[0]) && files[0].size > 50 * 1024 * 1024;
+
+      const res = isLargeSingleLocalFile
+        ? await authenticatedFetch(`${apiBase}/api/compress`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-file-name': encodeURIComponent(files[0].name),
+              'x-video-codec': videoCodec,
+              'x-video-crf': String(videoCrf),
+              'x-video-preset': videoPreset,
+              'x-resolution': resolution,
+              'x-audio-bitrate': audioBitrate,
+              'x-audio-format': audioFormat,
+              'x-image-quality': String(imageQuality),
+              'x-image-format': imageFormat,
+              'x-max-dimension': maxDimension,
+              'x-hardware-accel': String(hardwareAccel),
+            },
+            body: files[0],
+            signal: abortController.signal,
+          })
+        : await authenticatedFetch(`${apiBase}/api/compress`, {
+            method: 'POST',
+            body: formData,
+            signal: abortController.signal,
+          });
 
       if (!res.ok || !res.body) {
         const err = await res.json().catch(() => ({ error: 'Compression request failed' }));
@@ -632,8 +674,9 @@ export default function UniversalCompressorPage() {
         return;
       }
 
-      startJob(res);
+      startJob(res, abortController);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error('[HEVC COMPRESSOR] Network/Fetch Error:', err);
       updateJob({
         status: 'error',
@@ -833,6 +876,25 @@ export default function UniversalCompressorPage() {
                             </TooltipBottom>
                           );
                         })()}
+                        {!isProcessing && (
+                          <button
+                            type="button"
+                            onClick={() => setFiles(prev => prev.filter((_, i) => i !== idx))}
+                            aria-label={`Remove ${file.name}`}
+                            title="Remove file from queue"
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              color: 'var(--text-muted)',
+                              cursor: 'pointer',
+                              fontSize: '0.875rem',
+                              padding: '0 4px',
+                              lineHeight: 1,
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
                       </div>
                     </motion.div>
                   );
@@ -1035,6 +1097,25 @@ export default function UniversalCompressorPage() {
                   />
                 </div>
 
+                {!hardwareAccel && (
+                  <div className="form-group">
+                    <div className="form-header" style={{ marginBottom: '10px' }}>
+                      <span className="tiny-label" style={{ fontSize: '0.625rem', letterSpacing: '0.08em', color: 'var(--text-muted)' }}>ENCODER SPEED PRESET</span>
+                      <span className="mono-data">{videoPreset.toUpperCase()}</span>
+                    </div>
+                    <HevcOptionGrid
+                      items={(['ultrafast', 'fast', 'medium', 'slow'] as const).map(p => ({
+                        value: p,
+                        label: p.toUpperCase(),
+                        testId: `video-preset-${p}`,
+                      }))}
+                      selected={videoPreset}
+                      onSelect={setVideoPreset}
+                      reducedMotion={shouldReduceMotion}
+                    />
+                  </div>
+                )}
+
                 {hardwareProfile?.isHardwareAccelerated === true && (
                   <div className="form-group" style={{ paddingTop: '6px' }}>
                     <label
@@ -1055,7 +1136,10 @@ export default function UniversalCompressorPage() {
                         type="checkbox"
                         className="cel-check-input"
                         checked={hardwareAccel}
-                        onChange={e => setHardwareAccel(e.target.checked)}
+                        onChange={e => {
+                          userToggledHwRef.current = true;
+                          setHardwareAccel(e.target.checked);
+                        }}
                         data-testid="hw-accel-toggle"
                       />
                       <span>HARDWARE ACCELERATION (GPU)</span>
@@ -1329,9 +1413,28 @@ export default function UniversalCompressorPage() {
               <span className="mono-data" data-testid="queue-count">
                 {files.length > 0 ? `QUEUE: ${files.length.toLocaleString('en-US')} ${files.length === 1 ? 'FILE' : 'FILES'}` : 'QUEUE: 0 FILES'}
               </span>
+              {isProcessing && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '4px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
               {downloadUrl && (
                 <motion.a
-                  href={downloadUrl}
+                  href={appendAuthToken(downloadUrl, sessionToken)}
                   download
                   className="tiny-label"
                   data-testid="download-all-zip-btn"
@@ -1348,7 +1451,7 @@ export default function UniversalCompressorPage() {
                     boxShadow: '0 0 10px rgba(255, 90, 0, 0.2)'
                   }}
                 >
-                  [ BATCH DOWNLOAD (.ZIP) ]
+                  {downloadUrl.includes('output.zip') ? '[ BATCH DOWNLOAD (.ZIP) ]' : '[ DOWNLOAD OUTPUT ]'}
                 </motion.a>
               )}
             </div>

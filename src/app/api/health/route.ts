@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { problemJsonResponse } from '../../../lib/agent/problemDetails';
+import { readMemoryTelemetry } from '../../../lib/system/workloadGovernor';
 
 const TOOL_ROUTES = [
   '/tools/hevc',
@@ -12,8 +13,8 @@ const TOOL_ROUTES = [
 
 export async function GET() {
   const uptime = process.uptime();
-  const memBytes = process.memoryUsage().rss;
-  const memMB = Math.round(memBytes / 1024 / 1024);
+  const mem = readMemoryTelemetry();
+  const memMB = mem.rssMB;
   const timestamp = new Date().toISOString();
 
   // Build per-route status map (all are statically registered, so OK if server is up)
@@ -23,14 +24,18 @@ export async function GET() {
     routes[route] = 'ok';
   }
 
-  // Memory pressure check — warn if RSS > 1.2 GB
-  const memStatus = memMB > 1200 ? 'warn' : 'ok';
+  // Memory pressure check — warn based on cgroup quota in constrained cloud containers or 1.2 GB RSS locally
+  const memStatus = mem.constrained
+    ? (mem.usageRatio > 0.82 || memMB > Math.round(mem.limitMB * 0.82) ? 'warn' : 'ok')
+    : (memMB > 1200 ? 'warn' : 'ok');
   const overallStatus = memStatus === 'warn' ? 'degraded' : 'ok';
 
   const body = {
     status: overallStatus,
     uptime: Math.round(uptime * 10) / 10,
     memoryMB: memMB,
+    memoryLimitMB: mem.limitMB,
+    constrained: mem.constrained,
     memStatus,
     nodeVersion: process.version,
     nextVersion: '14.2.35',

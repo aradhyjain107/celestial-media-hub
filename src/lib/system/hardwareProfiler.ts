@@ -141,7 +141,12 @@ export async function fetchNativeHardwareProfile(): Promise<HardwareProfile> {
     if (!json.success || !json.profile) throw new Error("Invalid hardware payload");
 
     const p: DeviceHardwareProfile = json.profile;
-    const isHwAccel = p.hardwareAccelerators.videoToolbox || p.hardwareAccelerators.nvenc || p.hardwareAccelerators.vaapi || p.hardwareAccelerators.qsv;
+    const isHwAccel =
+      p.hardwareAccelerators.videoToolbox ||
+      p.hardwareAccelerators.nvenc ||
+      p.hardwareAccelerators.vaapi ||
+      p.hardwareAccelerators.qsv ||
+      Boolean(p.hardwareAccelerators.amf);
 
     const mapped: HardwareProfile = {
       cpuModel: p.cpuModel,

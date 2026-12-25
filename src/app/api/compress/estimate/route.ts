@@ -3,6 +3,11 @@ import { executeFfmpeg, probeMediaStreams, isEncoderAvailable } from '../../../.
 import { isConstrainedContainer } from '../../../../lib/system/serverHardwareProfiler';
 import { buildSoftwareVideoCompressArgs } from '../../../../lib/media/videoCompressArgs';
 import { createJobDir, cleanupJobDir } from '../../../../lib/system/temp';
+import {
+  assertRequestSizeAllowed,
+  sweepEstimateCacheIfNeeded,
+  WorkloadLimitError,
+} from '../../../../lib/system/workloadGovernor';
 import { verifyAuth } from '../../../../lib/security/auth';
 import { sanitizeError } from '../../../../lib/security/errors';
 import { randomUUID, createHash } from 'node:crypto';
@@ -61,6 +66,8 @@ export async function POST(req: NextRequest) {
   const scratchDir = createJobDir(scratchJobId);
 
   try {
+    sweepEstimateCacheIfNeeded(10 * 60 * 1000, isConstrainedContainer() ? 64 * 1024 * 1024 : 512 * 1024 * 1024);
+    assertRequestSizeAllowed(req, 60);
 
     const contentType = req.headers.get('content-type') || '';
     let videoCodec = 'hevc';
@@ -107,9 +114,26 @@ export async function POST(req: NextRequest) {
         const cachedPath = getCacheFilePath(session.userId, key, f.name, f.size);
         // eslint-disable-next-line security/detect-non-literal-fs-filename
         if (!fs.existsSync(cachedPath)) {
-          const buf = Buffer.from(await f.arrayBuffer());
-          // eslint-disable-next-line security/detect-non-literal-fs-filename
-          fs.writeFileSync(cachedPath, buf);
+          if (typeof (f as any).stream === 'function') {
+            const reader = (f as any).stream().getReader();
+            // eslint-disable-next-line security/detect-non-literal-fs-filename
+            const handle = await fs.promises.open(cachedPath, 'w');
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  await handle.write(value, 0, value.byteLength);
+                }
+              }
+            } finally {
+              await handle.close().catch(() => {});
+            }
+          } else {
+            const buf = Buffer.from(await f.arrayBuffer());
+            // eslint-disable-next-line security/detect-non-literal-fs-filename
+            fs.writeFileSync(cachedPath, buf);
+          }
         }
         items.push({ key, name: f.name, size: f.size, cachedPath });
       }
@@ -384,6 +408,9 @@ export async function POST(req: NextRequest) {
       totalEstimated
     });
   } catch (err: unknown) {
+    if (err instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: err.userMessage }, { status: err.status });
+    }
     const { error: msg, status } = sanitizeError(err, 'POST /api/compress/estimate');
     return NextResponse.json({ error: msg }, { status });
   } finally {

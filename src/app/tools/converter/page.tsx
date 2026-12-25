@@ -142,7 +142,7 @@ export default function UniversalConverter() {
   const shouldReduceMotion = Boolean(useReducedMotion());
   const sessionToken = useSessionToken();
   /* ── State ── */
-  const { jobState, startJob, clearJob, updateJob } = useJob('converter');
+  const { jobState, startJob, clearJob, updateJob, cancelJob } = useJob('converter');
 
   const [files, setFiles] = useState<File[]>(() => jobState?.files ?? []);
   const [queueItems, setQueueItems] = useState<QueueItem[]>(() => jobState?.queueItems ?? []);
@@ -237,19 +237,6 @@ export default function UniversalConverter() {
   const isAudioFormat = AUDIO_FORMATS.includes(outputFormat as any);
   const isImageFormat = IMAGE_FORMATS.includes(outputFormat as any);
   const isGif = outputFormat === 'gif';
-
-  // If user navigated away and came back after conversion finished, auto-download
-  useEffect(() => {
-    if (jobState?.status === 'complete' && jobState.downloadUrl) {
-      const a = document.createElement('a');
-      a.href = jobState.downloadUrl;
-      a.download = files.length > 1 ? 'output.zip' : `output.${outputFormat}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const isAudioOnlyPayload = hasFiles && categoryCounts.AUDIO > 0 && categoryCounts.VIDEO === 0 && categoryCounts.PHOTO === 0;
   const isPhotoOnlyPayload = hasFiles && categoryCounts.PHOTO > 0 && categoryCounts.VIDEO === 0 && categoryCounts.AUDIO === 0;
@@ -369,7 +356,9 @@ export default function UniversalConverter() {
         formData.append('attachedVideo', attachedVideo);
       }
       formData.append('videoStartTime', String(videoStartTime));
-      formData.append('videoEndTime', String(videoEndTime));
+      if (videoEndTime > videoStartTime) {
+        formData.append('videoEndTime', String(videoEndTime));
+      }
       formData.append('audioSyncMode', audioSyncMode);
       formData.append('visualizerStyle', visualizerStyle);
       formData.append('visualizerColor', visualizerColor);
@@ -378,6 +367,7 @@ export default function UniversalConverter() {
       formData.append('useVisualizer', String(useVisualizer || !attachedVideo));
     }
 
+    const abortController = new AbortController();
     try {
       updateJob({
         status: 'processing',
@@ -405,11 +395,13 @@ export default function UniversalConverter() {
             ...(isGif ? { 'x-gif-fps': String(gifFps), 'x-gif-palette': String(gifPalette) } : {}),
           },
           body: files[0],
+          signal: abortController.signal,
         });
       } else {
         res = await authenticatedFetch(`${apiBase}/api/convert`, {
           method: 'POST',
           body: formData,
+          signal: abortController.signal,
         });
       }
 
@@ -424,7 +416,7 @@ export default function UniversalConverter() {
       }
 
       if (res.headers.get('content-type')?.includes('text/event-stream') || res.body) {
-        startJob(res);
+        startJob(res, abortController);
       } else {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
@@ -442,6 +434,7 @@ export default function UniversalConverter() {
         });
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error('Conversion failed:', err);
       updateJob({
         status: 'error',
@@ -556,6 +549,10 @@ export default function UniversalConverter() {
                   onSyncModeChange={setAudioSyncMode}
                   visualizerStyle={visualizerStyle}
                   onVisualizerStyleChange={setVisualizerStyle}
+                  visualizerColor={visualizerColor}
+                  onVisualizerColorChange={setVisualizerColor}
+                  visualizerBg={visualizerBg}
+                  onVisualizerBgChange={setVisualizerBg}
                   useVisualizer={useVisualizer}
                   onToggleVisualizer={setUseVisualizer}
                   onClearAudio={handleClear}
@@ -659,18 +656,41 @@ export default function UniversalConverter() {
                           <span className="tiny-label" style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
                             {formatSize(file.size)}
                           </span>
+                          {!processing && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiles(prev => prev.filter((_, i) => i !== idx));
+                                setQueueItems(prev => prev.filter((_, i) => i !== idx));
+                              }}
+                              aria-label={`Remove ${file.name}`}
+                              title="Remove file from queue"
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                color: 'var(--text-muted)',
+                                cursor: 'pointer',
+                                fontSize: '0.875rem',
+                                padding: '0 4px',
+                                lineHeight: 1,
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
                           {jobState?.downloadUrl && status === 'COMPLETE' && (() => {
+                            const matchingGen = jobState?.generatedFiles?.at(idx);
                             const jobId = jobState.downloadUrl.split('jobId=')[1]?.split('&')[0];
                             const baseName = file.name.substring(0, file.name.lastIndexOf('.')) || file.name;
                             const isSingle = files.length === 1;
-                            let targetFile = isSingle
+                            let targetFile = matchingGen?.name || (isSingle
                               ? `output.${outputFormat}`
-                              : `converted_${idx + 1}_${baseName}.${outputFormat}`;
-                            if (jobState.downloadUrl.includes('file=')) {
+                              : `converted_${idx + 1}_${baseName}.${outputFormat}`);
+                            if (!matchingGen && jobState.downloadUrl.includes('file=')) {
                               const paramFile = jobState.downloadUrl.split('file=')[1]?.split('&')[0];
                               if (isSingle && paramFile) targetFile = decodeURIComponent(paramFile);
                             }
-                            const rawHref = `/api/download?jobId=${jobId}&file=${encodeURIComponent(targetFile)}`;
+                            const rawHref = matchingGen?.downloadUrl || `/api/download?jobId=${jobId}&file=${encodeURIComponent(targetFile)}`;
                             const downloadHref = appendAuthToken(rawHref, sessionToken);
 
                             return (
@@ -1119,9 +1139,28 @@ export default function UniversalConverter() {
               <span className="mono-data">
                 {hasFiles ? `TARGET: ${files.length.toLocaleString('en-US')} ${files.length === 1 ? 'FILE' : 'FILES'}` : 'QUEUE: 0 FILES'}
               </span>
+              {processing && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '4px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
               {jobState?.downloadUrl && (
                 <motion.a
-                  href={jobState.downloadUrl}
+                  href={appendAuthToken(jobState.downloadUrl, sessionToken)}
                   download
                   className="tiny-label"
                   data-testid="download-all-zip-btn"
@@ -1138,7 +1177,7 @@ export default function UniversalConverter() {
                     boxShadow: '0 0 10px rgba(255, 90, 0, 0.2)'
                   }}
                 >
-                  [ DOWNLOAD OUTPUT ]
+                  {jobState.downloadUrl.includes('output.zip') ? '[ BATCH DOWNLOAD (.ZIP) ]' : '[ DOWNLOAD OUTPUT ]'}
                 </motion.a>
               )}
             </div>

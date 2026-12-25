@@ -61,15 +61,95 @@ export async function GET(req: NextRequest) {
 
   // eslint-disable-next-line security/detect-non-literal-fs-filename
   const stats = fs.statSync(filePath);
+  const keepAlive = searchParams.get('keep') === '1';
+
+  if (keepAlive) {
+    try {
+      const now = new Date();
+      // eslint-disable-next-line security/detect-non-literal-fs-filename
+      fs.utimesSync(masterDir, now, now);
+    } catch {}
+  }
+
+  // Parse optional HTTP Range header for resumable downloads & Safari/iOS media compatibility
+  const rangeHeader = req.headers.get('range');
+  let start = 0;
+  let end = stats.size > 0 ? stats.size - 1 : 0;
+  let isPartial = false;
+
+  if (rangeHeader && stats.size > 0) {
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      const rawStart = match[1];
+      const rawEnd = match[2];
+      if (rawStart === '' && rawEnd !== '') {
+        const suffixLen = Number.parseInt(rawEnd, 10);
+        if (Number.isFinite(suffixLen) && suffixLen > 0) {
+          start = Math.max(0, stats.size - suffixLen);
+          end = stats.size - 1;
+          isPartial = true;
+        }
+      } else {
+        const parsedStart = rawStart ? Number.parseInt(rawStart, 10) : 0;
+        const parsedEnd = rawEnd ? Number.parseInt(rawEnd, 10) : stats.size - 1;
+        if (
+          Number.isFinite(parsedStart) &&
+          Number.isFinite(parsedEnd) &&
+          parsedStart >= 0 &&
+          parsedStart < stats.size &&
+          parsedEnd >= parsedStart
+        ) {
+          start = parsedStart;
+          end = Math.min(parsedEnd, stats.size - 1);
+          isPartial = true;
+        } else {
+          return new NextResponse(null, {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${stats.size}` },
+          });
+        }
+      }
+    }
+  }
 
   // Create stream
-  // eslint-disable-next-line security/detect-non-literal-fs-filename
-  const fileStream = fs.createReadStream(filePath);
+  const fileStream = isPartial
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    ? fs.createReadStream(filePath, { start, end })
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    : fs.createReadStream(filePath);
   
+  const CLEANUP_TIMERS_KEY = Symbol.for('celestial.downloadCleanupTimers');
+  const getCleanupTimers = (): Map<string, NodeJS.Timeout> => {
+    const g = globalThis as Record<symbol, Map<string, NodeJS.Timeout> | undefined>;
+    // eslint-disable-next-line security/detect-object-injection
+    if (!g[CLEANUP_TIMERS_KEY]) {
+      // eslint-disable-next-line security/detect-object-injection
+      g[CLEANUP_TIMERS_KEY] = new Map<string, NodeJS.Timeout>();
+    }
+    // eslint-disable-next-line security/detect-object-injection
+    return g[CLEANUP_TIMERS_KEY]!;
+  };
+
   let cleanupScheduled = false;
   const scheduleCleanup = () => {
     if (cleanupScheduled) return;
     cleanupScheduled = true;
+
+    if (keepAlive) {
+      const timers = getCleanupTimers();
+      const existing = timers.get(jobId);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        timers.delete(jobId);
+        cleanupJobDir(jobId);
+        unregisterJobOwner(jobId);
+      }, 10 * 60 * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+      timers.set(jobId, timer);
+      return;
+    }
+
     setTimeout(() => {
       cleanupJobDir(jobId);
       unregisterJobOwner(jobId);
@@ -152,12 +232,20 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  const contentLength = isPartial ? end - start + 1 : stats.size;
+  const responseHeaders: Record<string, string> = {
+    // RFC 6266: use filename* with percent-encoding to prevent header injection
+    'Content-Disposition': `attachment; filename="${safeFile.replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(safeFile)}`,
+    'Content-Length': contentLength.toString(),
+    'Content-Type': 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+  };
+  if (isPartial) {
+    responseHeaders['Content-Range'] = `bytes ${start}-${end}/${stats.size}`;
+  }
+
   return new NextResponse(stream, {
-    headers: {
-      // RFC 6266: use filename* with percent-encoding to prevent header injection
-      'Content-Disposition': `attachment; filename="${safeFile.replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(safeFile)}`,
-      'Content-Length': stats.size.toString(),
-      'Content-Type': 'application/octet-stream'
-    }
+    status: isPartial ? 206 : 200,
+    headers: responseHeaders,
   });
 }

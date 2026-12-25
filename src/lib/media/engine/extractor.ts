@@ -14,6 +14,8 @@ export interface VideoMetadata {
     bitrate: number;
     quality?: string;
     contentLength: number;
+    vcodec?: string;
+    acodec?: string;
     type: 'video' | 'audio';
   }[];
 }
@@ -33,23 +35,32 @@ export class CelestialExtractor {
     try {
       console.log(`[TURBO] Using yt-dlp skeleton key for: ${videoId}`);
       const targetUrl = `https://www.youtube.com/watch?v=${videoId}`;
-      const { stdout } = await execFileAsync(env.YTDLP_PATH, [
+    const { stdout } = await execFileAsync(
+      env.YTDLP_PATH,
+      [
         '--dump-json',
         '--no-warnings',
         '--no-playlist',
+        '--no-check-formats',
         '--',
-        targetUrl
-      ]);
+        targetUrl,
+      ],
+      { maxBuffer: 32 * 1024 * 1024, timeout: 35000 }
+    );
       const data = JSON.parse(stdout);
 
-      const streams = (data.formats || []).map((format: any) => ({
-        url: format.url,
-        mimeType: format.ext,
-        bitrate: format.tbr,
-        quality: format.format_note || format.resolution,
-        contentLength: format.filesize || 0,
-        type: format.vcodec !== 'none' ? 'video' : 'audio',
-      }));
+      const streams = (data.formats || [])
+        .filter((format: any) => format && format.url && (format.vcodec !== 'none' || format.acodec !== 'none'))
+        .map((format: any) => ({
+          url: format.url,
+          mimeType: format.ext,
+          bitrate: format.tbr || 0,
+          quality: format.format_note || format.resolution,
+          contentLength: format.filesize || format.filesize_approx || 0,
+          vcodec: format.vcodec || 'none',
+          acodec: format.acodec || 'none',
+          type: (format.vcodec && format.vcodec !== 'none' ? 'video' : 'audio') as 'video' | 'audio',
+        }));
 
       return {
         title: data.title,

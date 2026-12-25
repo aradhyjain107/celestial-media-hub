@@ -17,7 +17,13 @@ import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { isPdfFile, convertPdfToImage } from '../../../lib/media/pdfRasterizer';
 import { createZipArchive } from '../../../lib/utils/archive';
-import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
+import { getServerHardwareProfile, isConstrainedContainer } from '../../../lib/system/serverHardwareProfiler';
+import {
+  acquireWorkloadSlot,
+  assertCloudMediaCapability,
+  assertRequestSizeAllowed,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
 import {
   parseFormDataGDriveEntries,
   resolveGoogleDriveStream,
@@ -52,11 +58,41 @@ async function buildConvertArgs(
   const isVideoContainerSupportingH264 = !isAudioTarget && !opts.isImage && !opts.isGif && opts.outputFormat !== 'webm';
 
   if (isVideoContainerSupportingH264) {
-    const isVTB = process.platform === 'darwin' && !process.env.VITEST;
-    const vEncoder = isVTB ? 'h264_videotoolbox' : 'libx264';
-    const vEncodeFlags = isVTB
-      ? ['-c:v', 'h264_videotoolbox', '-b:v']
-      : ['-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'high', '-level', '4.2', '-pix_fmt', 'yuv420p'];
+    let hwH264Encoder: string | null = null;
+    if (!process.env.VITEST) {
+      const { resolveBestHardwareEncoder } = await import('../../../lib/media/ffmpeg');
+      hwH264Encoder = await resolveBestHardwareEncoder('h264').catch(() => null);
+    }
+    const isVTB = Boolean(hwH264Encoder && hwH264Encoder.includes('videotoolbox'));
+    const buildPresetVideoFlags = (bitrate: string, crf: string, swPreset: string, vf?: string): string[] => {
+      const vfParts: string[] = [];
+      if (vf) vfParts.push(vf);
+      let codecFlags: string[];
+      if (hwH264Encoder) {
+        if (hwH264Encoder.includes('videotoolbox')) {
+          codecFlags = ['-c:v', hwH264Encoder, '-b:v', bitrate, '-pix_fmt', 'yuv420p'];
+        } else if (hwH264Encoder.includes('vaapi')) {
+          codecFlags = ['-vaapi_device', '/dev/dri/renderD128', '-c:v', hwH264Encoder, '-b:v', bitrate];
+          vfParts.push('format=nv12,hwupload');
+        } else if (hwH264Encoder.includes('nvenc')) {
+          codecFlags = ['-c:v', hwH264Encoder, '-b:v', bitrate, '-pix_fmt', 'yuv420p'];
+        } else if (hwH264Encoder.includes('amf')) {
+          codecFlags = ['-c:v', hwH264Encoder, '-rc', 'cqp', '-qp_i', crf, '-qp_p', crf, '-pix_fmt', 'yuv420p'];
+        } else if (hwH264Encoder.includes('qsv')) {
+          codecFlags = ['-c:v', hwH264Encoder, '-global_quality', crf, '-pix_fmt', 'yuv420p'];
+        } else {
+          codecFlags = ['-c:v', hwH264Encoder, '-b:v', bitrate, '-pix_fmt', 'yuv420p'];
+        }
+      } else {
+        codecFlags = swPreset === 'fast'
+          ? ['-c:v', 'libx264', '-crf', crf, '-preset', 'fast', '-pix_fmt', 'yuv420p']
+          : ['-c:v', 'libx264', '-crf', crf, '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'];
+      }
+      if (vfParts.length > 0) {
+        codecFlags.push('-vf', vfParts.join(','));
+      }
+      return codecFlags;
+    };
 
     const applyPresetModifiers = (targetArgs: string[]) => {
       if (opts.stripAudio && !targetArgs.includes('-an')) {
@@ -73,59 +109,65 @@ async function buildConvertArgs(
     };
 
     if (preset === 'twitter') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '4M', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', 'faststart');
+      if (hwH264Encoder) {
+        args.push(...buildPresetVideoFlags('4M', '23', 'ultrafast'), '-c:a', 'aac', '-b:a', '192k', '-movflags', 'faststart');
       } else {
         args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'high', '-level', '4.2',
                   '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', 'faststart');
       }
-      return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'Twitter preset — H.264/AAC hardware accelerated' };
+      return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: `Twitter preset — ${hwH264Encoder ? 'GPU hardware accelerated' : 'H.264/AAC'}` };
     } else if (preset === 'instagram' || preset === 'tiktok') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '4M', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
-                  '-vf', 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2');
+      const verticalVf = 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2';
+      if (hwH264Encoder) {
+        args.push(...buildPresetVideoFlags('4M', '23', 'ultrafast', verticalVf), '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart');
       } else {
         args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'high', '-level', '4.2',
                   '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
-                  '-vf', 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2');
+                  '-vf', verticalVf);
       }
       return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: `${preset} preset — vertical crop` };
     } else if (preset === 'whatsapp') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '1.2M', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:480',
-                  '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart');
-      } else {
-        args.push('-c:v', 'libx264', '-crf', '28', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:480',
-                  '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart');
-      }
+      args.push(...buildPresetVideoFlags('1.2M', '28', 'ultrafast', 'scale=-2:480'),
+                '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart');
       return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'WhatsApp preset — compressed 480p' };
     } else if (preset === 'discord') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '2M', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:720',
-                  '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart');
-      } else {
-        args.push('-c:v', 'libx264', '-crf', '26', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:720',
-                  '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart');
-      }
+      args.push(...buildPresetVideoFlags('2M', '26', 'ultrafast', 'scale=-2:720'),
+                '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart');
       return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'Discord preset — 720p' };
     } else if (preset === 'email') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '800k', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:360',
-                  '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart');
-      } else {
-        args.push('-c:v', 'libx264', '-crf', '32', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:360',
-                  '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart');
-      }
+      args.push(...buildPresetVideoFlags('800k', '32', 'ultrafast', 'scale=-2:360'),
+                '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart');
       return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'Email preset — low bitrate 360p' };
     } else if (preset === 'high') {
-      if (isVTB) {
-        args.push('-c:v', 'h264_videotoolbox', '-b:v', '8M', '-pix_fmt', 'yuv420p',
-                  '-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart');
-      } else {
-        args.push('-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
-                  '-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart');
+      // Smart instant remux: when source video is already compatible with the target container and no
+      // speed/resolution/metadata transforms are requested, skip the expensive H.264 re-encode!
+      if (!process.env.VITEST && opts.speed === 1 && opts.resolution === 'original' && !opts.stripAudio && !opts.stripMetadata) {
+        const probeInfo = await probeMediaStreams(inputPath, opts?.remoteHeaders);
+        if (probeInfo.hasVideo) {
+          const decision = decideStrategy({ videoCodec: probeInfo.videoCodec, audioCodec: probeInfo.audioCodec }, opts);
+          const isQuickTimeContainer = opts.outputFormat === 'mp4' || opts.outputFormat === 'mov' || opts.outputFormat === 'm4a';
+          const isHevc = probeInfo.videoCodec && (probeInfo.videoCodec.toLowerCase().includes('hevc') || probeInfo.videoCodec.toLowerCase().includes('h265'));
+          if (decision.strategy === 'remux') {
+            args.push('-c', 'copy');
+            if (isQuickTimeContainer) {
+              args.push('-movflags', '+faststart');
+              if (isHevc) args.push('-tag:v', 'hvc1');
+            }
+            return { args, strategy: 'REMUX', reason: `Smart lossless remux — ${decision.reason}` };
+          }
+          if (decision.strategy === 'copy-video') {
+            args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k');
+            if (isQuickTimeContainer) {
+              args.push('-movflags', '+faststart');
+              if (isHevc) args.push('-tag:v', 'hvc1');
+            }
+            return { args, strategy: 'COPY+VIDEO', reason: `Smart lossless video copy — ${decision.reason}` };
+          }
+        }
       }
-      return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: 'High quality preset — hardware accelerated' };
+      args.push(...buildPresetVideoFlags('8M', '18', 'fast'),
+                '-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart');
+      return { args: applyPresetModifiers(args), strategy: 'ENCODE', reason: `High quality preset — ${isVTB ? 'VideoToolbox' : hwH264Encoder ? 'GPU hardware accelerated' : 'H.264/AAC'}` };
     } else if (preset === 'remux') {
       const streamInfo = await probeMediaStreams(inputPath, opts?.remoteHeaders);
       const isQuickTimeContainer = opts.outputFormat === 'mp4' || opts.outputFormat === 'mov' || opts.outputFormat === 'm4a';
@@ -198,6 +240,17 @@ async function buildConvertArgs(
   const decision = decideStrategy({ videoCodec: streamInfo.videoCodec, audioCodec: streamInfo.audioCodec }, opts);
   const strategyArgs = buildStrategyArgs(decision.strategy, opts);
   args.push(...strategyArgs);
+
+  // Speed up local WebM/VP9 transcoding via row-level multi-threading on unconstrained hosts
+  if (
+    targetExt === 'webm' &&
+    !process.env.VITEST &&
+    !isConstrainedContainer() &&
+    args.includes('libvpx-vp9') &&
+    !args.includes('-row-mt')
+  ) {
+    args.push('-row-mt', '1', '-cpu-used', '4');
+  }
 
   if (isQuickTimeContainer) {
     if (isHevc && !args.includes('-tag:v')) {
@@ -510,6 +563,7 @@ export async function POST(req: NextRequest) {
   const jobId = randomUUID();
   registerJobOwner(jobId, session.userId);
   try {
+    assertRequestSizeAllowed(req);
     const contentType = req.headers.get('content-type') || '';
     const hasStreamHeader = !!req.headers.get('x-file-name') || contentType.includes('application/octet-stream');
 
@@ -581,7 +635,9 @@ export async function POST(req: NextRequest) {
       const stream = new ReadableStream({
         async start(controller) {
           const enc = new TextEncoder();
+          let releaseSlot: (() => void) | null = null;
           try {
+            releaseSlot = await acquireWorkloadSlot(req.signal);
             if (req.signal?.aborted || cleanedUp) return;
             const inputPath = await writeInputFile(jobId, filename, req.body!);
             if (req.signal?.aborted || cleanedUp) return;
@@ -651,6 +707,7 @@ export async function POST(req: NextRequest) {
               cleanedUp = true;
             }
           } finally {
+            releaseSlot?.();
             (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(jobId);
             if (!cleanedUp) {
               try {
@@ -820,7 +877,9 @@ export async function POST(req: NextRequest) {
     const stream = new ReadableStream({
       async start(controller) {
         const enc = new TextEncoder();
+        let releaseSlot: (() => void) | null = null;
         try {
+          releaseSlot = await acquireWorkloadSlot(req.signal);
           if (!isMultiFile) {
             const remoteEntry = filesToProcess.length === 0 ? resolvedRemoteEntries[0] : null;
             const rawFile = filesToProcess[0];
@@ -984,12 +1043,29 @@ export async function POST(req: NextRequest) {
               controller.enqueue(enc.encode(`data: {"progress":100}\n\n`));
               
               if (outFiles.length > 1) {
+                const fileBasenames = outFiles.map(f => path.basename(f));
+                const pdfFilesMeta = fileBasenames.map((name) => {
+                  let size = 0;
+                  try {
+                    // eslint-disable-next-line security/detect-non-literal-fs-filename
+                    size = fs.statSync(path.join(masterDir, name)).size;
+                  } catch {}
+                  return {
+                    name,
+                    size,
+                    downloadUrl: `/api/download?jobId=${jobId}&file=${encodeURIComponent(name)}`,
+                  };
+                });
                 try {
-                  const fileBasenames = outFiles.map(f => path.basename(f));
                   createZipArchive(masterDir, fileBasenames, 'output.zip');
                 } catch {}
                 controller.enqueue(enc.encode(
-                  `data: {"status":"complete","downloadUrl":"/api/download?jobId=${jobId}&file=output.zip","filename":"output.zip"}\n\n`
+                  `data: ${JSON.stringify({
+                    status: 'complete',
+                    downloadUrl: `/api/download?jobId=${jobId}&file=output.zip`,
+                    filename: 'output.zip',
+                    files: pdfFilesMeta,
+                  })}\n\n`
                 ));
               } else {
                 const finalFile = path.basename(outFiles[0] || outputPath);
@@ -1000,6 +1076,12 @@ export async function POST(req: NextRequest) {
 
             } else {
               // Branch 4: Standard single file convert
+              if (!isRemote && isGif) {
+                assertCloudMediaCapability({
+                  kind: 'gif',
+                  durationSec: streamInfo.duration,
+                });
+              }
               const branchOpts = isRemote
                 ? { ...opts, isRemote: true, remoteHeaders: remoteEntry?.remoteHeaders }
                 : opts;
@@ -1179,8 +1261,25 @@ export async function POST(req: NextRequest) {
             // eslint-disable-next-line security/detect-non-literal-fs-filename
             const zipCreated = fs.existsSync(path.join(masterDir, 'output.zip'));
             const finalFile = (!isSingle && zipCreated) ? 'output.zip' : files[0];
+            const generatedFilesMeta = files.map((name) => {
+              let size = 0;
+              try {
+                // eslint-disable-next-line security/detect-non-literal-fs-filename
+                size = fs.statSync(path.join(masterDir, name)).size;
+              } catch {}
+              return {
+                name,
+                size,
+                downloadUrl: `/api/download?jobId=${jobId}&file=${encodeURIComponent(name)}`,
+              };
+            });
             controller.enqueue(enc.encode(
-              `data: {"status":"complete","downloadUrl":"/api/download?jobId=${jobId}&file=${encodeURIComponent(finalFile)}"}\n\n`
+              `data: ${JSON.stringify({
+                status: 'complete',
+                downloadUrl: `/api/download?jobId=${jobId}&file=${encodeURIComponent(finalFile)}`,
+                filename: finalFile,
+                files: generatedFilesMeta,
+              })}\n\n`
             ));
           }
 
@@ -1198,6 +1297,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(jobId);
           if (!cleanedUp) {
             try {
@@ -1232,6 +1332,9 @@ export async function POST(req: NextRequest) {
 
   } catch (error: unknown) {
     if (jobId) cleanupJobDir(jobId);
+    if (error instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: error.userMessage }, { status: error.status });
+    }
     if (error instanceof GDriveValidationError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }

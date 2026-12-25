@@ -41,8 +41,22 @@ import { isValidMediaUrl, detectMediaPlatform } from '../../../schemas/youtube';
 import { useJob } from '../../context/GlobalJobContext';
 import { authenticatedFetch, appendAuthToken, useSessionToken } from '../../../lib/security/clientAuth';
 
+function formatDurationLabel(val: unknown): string {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+    const totalSec = Math.floor(val);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+  return typeof val === 'string' ? val : '';
+}
+
 export default function YouTubeDownloader() {
-  const { jobState, startJob, updateJob, clearJob } = useJob('youtube');
+  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('youtube');
   const sessionToken = useSessionToken();
   const shouldReduceMotion = useReducedMotion();
   const urlInputId = useId();
@@ -60,6 +74,7 @@ export default function YouTubeDownloader() {
   const [tracks, setTracks] = useState<PlaylistTrack[]>(() => jobState?.options?.tracks ?? []);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const infoAbortRef = useRef<AbortController | null>(null);
   const fetchSeqRef = useRef(0);
   const hasManualFormatSelectionRef = useRef(false);
 
@@ -145,6 +160,10 @@ export default function YouTubeDownloader() {
       setUrlError('Invalid URL (must be youtube.com, youtu.be, or instagram.com)');
       return;
     }
+
+    infoAbortRef.current?.abort();
+    const controller = new AbortController();
+    infoAbortRef.current = controller;
     
     const reqSeq = ++fetchSeqRef.current;
     const platform = detectMediaPlatform(inputUrl);
@@ -157,7 +176,10 @@ export default function YouTubeDownloader() {
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
       const action = isPlaylist ? 'playlist-info' : 'info';
-      const res = await authenticatedFetch(`${apiBase}/api/youtube?action=${action}&url=${encodeURIComponent(inputUrl)}`);
+      const res = await authenticatedFetch(
+        `${apiBase}/api/youtube?action=${action}&url=${encodeURIComponent(inputUrl)}`,
+        { signal: controller.signal }
+      );
 
       if (reqSeq !== fetchSeqRef.current) return;
 
@@ -173,7 +195,7 @@ export default function YouTubeDownloader() {
         setTracks(data.tracks.map((t: any, i: number) => ({
           index: i,
           title: t.title,
-          duration: t.duration,
+          duration: formatDurationLabel(t.duration),
           selected: true,
         })));
         setVideoInfo({
@@ -185,14 +207,15 @@ export default function YouTubeDownloader() {
         setVideoInfo({
           title: data.title || (platform === 'instagram' ? 'Instagram Media' : 'Media Item'),
           thumbnail: data.thumbnail || '',
-          duration: data.duration ?? (platform === 'instagram' ? 'INSTAGRAM REEL / POST' : ''),
+          duration: formatDurationLabel(data.duration) || (platform === 'instagram' ? 'INSTAGRAM REEL / POST' : ''),
         });
       }
 
       updateJob({ statusText: 'READY', status: 'idle' });
     } catch (err: any) {
-      if (reqSeq !== fetchSeqRef.current) return;
-      updateJob({ statusText: `ERROR: ${err.message}`, status: 'error' });
+      if (err?.name === 'AbortError' || reqSeq !== fetchSeqRef.current) return;
+      // Preview metadata failures on long-form videos must not block the download button
+      updateJob({ statusText: 'READY TO DOWNLOAD', status: 'idle' });
     }
   }, [isPlaylist, updateJob]);
 
@@ -219,6 +242,7 @@ export default function YouTubeDownloader() {
 
   const handleAddCurrentToBatch = useCallback(() => {
     fetchSeqRef.current += 1;
+    infoAbortRef.current?.abort();
     if (debounceRef.current) {
       clearTimeout(debounceRef.current);
       debounceRef.current = null;
@@ -316,6 +340,13 @@ export default function YouTubeDownloader() {
   const handleInitialize = useCallback(async () => {
     if (effectiveBatchUrls.length === 0) return;
 
+    infoAbortRef.current?.abort();
+    fetchSeqRef.current += 1;
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+
     if (batchUrls.length > 0 && url.trim() && isValidMediaUrl(url.trim())) {
       setBatchUrls(effectiveBatchUrls);
       setUrl('');
@@ -351,12 +382,14 @@ export default function YouTubeDownloader() {
         payload.urls = effectiveBatchUrls;
       }
 
+      const abortController = new AbortController();
       const res = await authenticatedFetch(`${apiBase}/api/youtube`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: abortController.signal,
       });
 
       if (!res.ok) {
@@ -368,7 +401,7 @@ export default function YouTubeDownloader() {
 
       // Hand off to context if it's an SSE stream
       if (res.headers.get('content-type')?.includes('text/event-stream')) {
-        startJob(res);
+        startJob(res, abortController);
       } else {
         // Direct download fallback
         const blob = await res.blob();
@@ -418,7 +451,20 @@ export default function YouTubeDownloader() {
             rightAction={(url || batchUrls.length > 0) && (
               <button
                 type="button"
-                onClick={() => { setUrl(''); setBatchUrls([]); setUrlError(null); setVideoInfo(null); setTracks([]); clearJob(); }}
+                onClick={() => {
+                  infoAbortRef.current?.abort();
+                  fetchSeqRef.current += 1;
+                  if (debounceRef.current) {
+                    clearTimeout(debounceRef.current);
+                    debounceRef.current = null;
+                  }
+                  setUrl('');
+                  setBatchUrls([]);
+                  setUrlError(null);
+                  setVideoInfo(null);
+                  setTracks([]);
+                  clearJob();
+                }}
                 className="tiny-label"
                 style={{ background: 'transparent', border: 'none', cursor: 'pointer', opacity: 0.6 }}
               >
@@ -1009,6 +1055,25 @@ export default function YouTubeDownloader() {
           <div className="progress-meta">
             <span className="tiny-label">{statusText}</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              {status === 'DOWNLOADING' && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '3px',
+                    padding: '2px 8px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
               {status === 'COMPLETE' && jobState?.downloadUrl && (
                 <a
                   href={appendAuthToken(jobState.downloadUrl, sessionToken)}

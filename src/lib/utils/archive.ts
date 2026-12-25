@@ -17,13 +17,17 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-export function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
+export function crc32Update(crc: number, buf: Uint8Array, length: number = buf.length): number {
+  let c = crc >>> 0;
+  for (let i = 0; i < length; i++) {
     // eslint-disable-next-line security/detect-object-injection
-    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return c >>> 0;
+}
+
+export function crc32(buf: Buffer): number {
+  return (crc32Update(0xffffffff, buf, buf.length) ^ 0xffffffff) >>> 0;
 }
 
 function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
@@ -158,22 +162,117 @@ export function createZipArchive(
 
   const baseDir = path.resolve(cwd);
   const safeZipName = path.basename(zipFilename);
-  const entries: ZipEntryInput[] = [];
+  const targetZipPath = path.join(baseDir, safeZipName);
 
+  const validFiles: Array<{ filePath: string; name: string; stat: fs.Stats }> = [];
   for (const file of files) {
     const filePath = path.resolve(baseDir, file);
     if (!filePath.startsWith(baseDir + path.sep)) continue;
     if (!fs.existsSync(filePath)) continue;
     const stat = fs.statSync(filePath);
     if (!stat.isFile()) continue;
-    entries.push({
-      name: path.basename(filePath),
-      data: fs.readFileSync(filePath),
-      mtime: stat.mtime,
-    });
+    validFiles.push({ filePath, name: path.basename(filePath), stat });
   }
 
-  if (entries.length === 0) return;
-  const archive = buildZipBuffer(entries);
-  fs.writeFileSync(path.join(baseDir, safeZipName), archive);
+  if (validFiles.length === 0) return;
+
+  // Constant-memory (~4 MB) streaming PKZIP 2.0 writer (STORE method) to avoid buffering whole media batches in RAM
+  const STREAM_BUF_SIZE = 4 * 1024 * 1024;
+  const copyBuf = Buffer.allocUnsafe(STREAM_BUF_SIZE);
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  const outFd = fs.openSync(targetZipPath, 'w');
+  try {
+    for (const item of validFiles) {
+      const nameBuf = Buffer.from(item.name, 'utf8');
+      const { dosTime, dosDate } = toDosTimeDate(item.stat.mtime);
+      const rawSize = item.stat.size >>> 0;
+
+      // Write placeholder Local File Header (CRC patched after streaming payload)
+      const localHeaderOffset = offset;
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0x0800, 6);
+      localHeader.writeUInt16LE(0, 8); // STORE (0) — zero CPU/RAM doubling on media streams
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(0, 14); // CRC32 placeholder
+      localHeader.writeUInt32LE(rawSize, 18);
+      localHeader.writeUInt32LE(rawSize, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      fs.writeSync(outFd, localHeader, 0, localHeader.length, offset);
+      offset += localHeader.length;
+      fs.writeSync(outFd, nameBuf, 0, nameBuf.length, offset);
+      offset += nameBuf.length;
+
+      let crcState = 0xffffffff;
+      let bytesWritten = 0;
+      const inFd = fs.openSync(item.filePath, 'r');
+      try {
+        while (true) {
+          const bytesRead = fs.readSync(inFd, copyBuf, 0, STREAM_BUF_SIZE, null);
+          if (bytesRead <= 0) break;
+          crcState = crc32Update(crcState, copyBuf, bytesRead);
+          fs.writeSync(outFd, copyBuf, 0, bytesRead, offset);
+          offset += bytesRead;
+          bytesWritten += bytesRead;
+        }
+      } finally {
+        fs.closeSync(inFd);
+      }
+
+      const finalCrc = (crcState ^ 0xffffffff) >>> 0;
+      const patchBuf = Buffer.alloc(12);
+      patchBuf.writeUInt32LE(finalCrc, 0);
+      patchBuf.writeUInt32LE(bytesWritten >>> 0, 4);
+      patchBuf.writeUInt32LE(bytesWritten >>> 0, 8);
+      fs.writeSync(outFd, patchBuf, 0, patchBuf.length, localHeaderOffset + 14);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(20, 4); // version made by
+      centralHeader.writeUInt16LE(20, 6); // version needed
+      centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 filename flag
+      centralHeader.writeUInt16LE(0, 10); // STORE method
+      centralHeader.writeUInt16LE(dosTime, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
+      centralHeader.writeUInt32LE(finalCrc, 16);
+      centralHeader.writeUInt32LE(bytesWritten >>> 0, 20);
+      centralHeader.writeUInt32LE(bytesWritten >>> 0, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30); // extra length
+      centralHeader.writeUInt16LE(0, 32); // comment length
+      centralHeader.writeUInt16LE(0, 34); // disk number start
+      centralHeader.writeUInt16LE(0, 36); // internal file attrs
+      centralHeader.writeUInt32LE(0, 38); // external file attrs
+      centralHeader.writeUInt32LE(localHeaderOffset >>> 0, 42);
+
+      centralParts.push(centralHeader, nameBuf);
+    }
+
+    const centralDirBuffer = Buffer.concat(centralParts);
+    const centralDirOffset = offset;
+    fs.writeSync(outFd, centralDirBuffer, 0, centralDirBuffer.length, offset);
+    offset += centralDirBuffer.length;
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(validFiles.length, 8);
+    eocd.writeUInt16LE(validFiles.length, 10);
+    eocd.writeUInt32LE(centralDirBuffer.length >>> 0, 12);
+    eocd.writeUInt32LE(centralDirOffset >>> 0, 16);
+    eocd.writeUInt16LE(0, 20);
+    fs.writeSync(outFd, eocd, 0, eocd.length, offset);
+  } catch (streamErr) {
+    try { fs.closeSync(outFd); } catch {}
+    try { if (fs.existsSync(targetZipPath)) fs.unlinkSync(targetZipPath); } catch {}
+    throw streamErr;
+  }
+  fs.closeSync(outFd);
 }

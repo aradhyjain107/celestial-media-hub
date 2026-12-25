@@ -430,7 +430,7 @@ export async function probeMediaStreams(inputPath: string, extraHeaders?: string
   });
 }
 
-const HW_ENCODER_RE = /_(nvenc|vaapi|qsv|amf|videotoolbox)$/i;
+const HW_ENCODER_RE = /_(nvenc|vaapi|qsv|amf|videotoolbox|mf)$/i;
 const encoderProbeCache = new Map<string, boolean>();
 
 function hasCompiledEncoder(encoderName: string): Promise<boolean> {
@@ -452,17 +452,20 @@ function hasCompiledEncoder(encoderName: string): Promise<boolean> {
 
 function canInitializeHardwareEncoder(encoderName: string): Promise<boolean> {
   return new Promise((resolve) => {
+    const isVaapi = encoderName.toLowerCase().endsWith('_vaapi');
     // 1-frame null-sink dry run verifies GPU driver/device availability (e.g. avoids false positives for nvenc on CPU-only Linux)
-    const ffmpeg = cp.spawn(env.FFMPEG_PATH, [
+    const probeArgs = [
       '-v', 'error',
+      ...(isVaapi ? ['-vaapi_device', '/dev/dri/renderD128'] : []),
       '-f', 'lavfi',
       '-i', 'color=c=black:s=128x128:d=0.1',
-      '-pix_fmt', 'yuv420p',
+      ...(isVaapi ? ['-vf', 'format=nv12,hwupload'] : ['-pix_fmt', 'yuv420p']),
       '-frames:v', '1',
       '-c:v', encoderName,
       '-f', 'null',
       '-',
-    ]);
+    ];
+    const ffmpeg = cp.spawn(env.FFMPEG_PATH, probeArgs);
 
     const timer = setTimeout(() => {
       try { ffmpeg.kill('SIGKILL'); } catch {}
@@ -500,6 +503,60 @@ export async function isEncoderAvailable(encoderName: string): Promise<boolean> 
   return available;
 }
 
+const HW_ENCODER_CANDIDATES: Record<'hevc' | 'h264' | 'av1' | 'vp9', readonly string[]> = {
+  hevc: ['hevc_videotoolbox', 'hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'hevc_vaapi', 'hevc_mf'],
+  h264: ['h264_videotoolbox', 'h264_nvenc', 'h264_amf', 'h264_qsv', 'h264_vaapi', 'h264_mf'],
+  av1: ['av1_videotoolbox', 'av1_nvenc', 'av1_amf', 'av1_qsv', 'av1_vaapi'],
+  vp9: ['vp9_qsv', 'vp9_vaapi'],
+};
+
+/**
+ * Resolves the best working hardware video encoder across macOS (VideoToolbox),
+ * Windows (NVENC, AMF, QSV, MediaFoundation), and Linux (NVENC, QSV, VAAPI, AMF).
+ */
+export async function resolveBestHardwareEncoder(
+  codec: 'hevc' | 'h264' | 'av1' | 'vp9'
+): Promise<string | null> {
+  // eslint-disable-next-line security/detect-object-injection
+  const candidates = HW_ENCODER_CANDIDATES[codec] || [];
+  for (const encoder of candidates) {
+    if (await isEncoderAvailable(encoder)) {
+      return encoder;
+    }
+  }
+  return null;
+}
+
+/**
+ * Maps a CRF-style target (18–35) to the native quality flags for each OS GPU encoder.
+ */
+export function buildHardwareQualityArgs(hwEncoder: string, crf: number): string[] {
+  const lower = hwEncoder.toLowerCase();
+  if (lower.includes('videotoolbox')) {
+    // VideoToolbox uses 1-100 quality scale (100 = best quality, 1 = max compression)
+    // Invert CRF (18-35) so CRF 18 -> 85, CRF 28 -> 50, CRF 35 -> 25
+    const vtQuality = Math.max(15, Math.min(95, Math.round(85 - ((crf - 18) * (60 / 17)))));
+    return ['-c:v', hwEncoder, '-q:v', String(vtQuality)];
+  }
+  if (lower.includes('nvenc')) {
+    return ['-c:v', hwEncoder, '-cq:v', String(crf)];
+  }
+  if (lower.includes('amf')) {
+    return ['-c:v', hwEncoder, '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf)];
+  }
+  if (lower.includes('qsv')) {
+    return ['-c:v', hwEncoder, '-global_quality', String(crf)];
+  }
+  if (lower.includes('vaapi')) {
+    return ['-vaapi_device', '/dev/dri/renderD128', '-c:v', hwEncoder, '-qp', String(crf)];
+  }
+  if (lower.includes('_mf')) {
+    const mfQuality = Math.max(20, Math.min(95, 100 - (crf - 18) * 4));
+    return ['-c:v', hwEncoder, '-quality', String(mfQuality)];
+  }
+  return ['-c:v', hwEncoder, '-q:v', String(crf)];
+}
+
 export async function getMediaDuration(inputPath: string): Promise<number> {
   const info = await probeMediaStreams(inputPath);
   return info.duration;
@@ -508,6 +565,9 @@ export async function getMediaDuration(inputPath: string): Promise<number> {
 import os from 'node:os';
 
 export function getOptimalFfmpegThreads(): string {
+  if (process.env.RENDER === 'true') {
+    return '1';
+  }
   // Respect Linux cgroup RAM/CPU quotas (e.g. Render 512 MB / 0.15 vCPU) so FFmpeg stays single-threaded and avoids OOM.
   if (os.platform() === 'linux') {
     try {
@@ -536,11 +596,8 @@ export function getOptimalFfmpegThreads(): string {
     } catch {}
   }
 
-  const cpus = os.cpus();
-  const totalCores = cpus && cpus.length ? cpus.length : 4;
-  // Reserve at least 2 cores for macOS WindowServer / desktop responsiveness, cap CPU worker threads to 4
-  const safeThreads = Math.max(1, Math.min(totalCores - 2, 4));
-  return String(safeThreads);
+  // On unconstrained local macOS/Windows/Linux workstations, let FFmpeg auto-thread across all CPU cores
+  return '0';
 }
 
 export function executeFfmpeg(inputPath: string, args: string[], customDuration?: number): ReadableStream {
@@ -636,8 +693,9 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
           return;
         }
 
-        // Lower CPU scheduling priority on macOS/Unix to prevent WindowServer UI starvation
-        if (ffmpeg.pid) {
+        // Only lower CPU priority inside constrained cloud containers; on local workstations
+        // let Apple Silicon schedule Performance (P) cores and Windows 11 avoid EcoQoS E-core throttling.
+        if (ffmpeg.pid && getOptimalFfmpegThreads() === '1') {
           try {
             os.setPriority(ffmpeg.pid, os.constants.priority.PRIORITY_LOW);
           } catch {}

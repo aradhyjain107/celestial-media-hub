@@ -42,7 +42,7 @@ function splitFilename(name: string): { stem: string; ext: string } {
 export default function VideoMuter() {
   const shouldReduceMotion = useReducedMotion();
   const sessionToken = useSessionToken();
-  const { jobState, startJob, updateJob, clearJob } = useJob('muter');
+  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('muter');
   const hardwareProfile = useHardwareProfile();
   const videoRemuxLimit = getMediaBatchLimit(hardwareProfile, 'VIDEO', true);
   const [files, setFiles] = useState<File[]>(() => jobState?.files ?? []);
@@ -98,6 +98,7 @@ export default function VideoMuter() {
     formData.append('mode', mode);
     appendFilesAndGDriveToFormData(formData, files);
 
+    const abortController = new AbortController();
     try {
       updateJob({
         status: 'processing',
@@ -108,6 +109,7 @@ export default function VideoMuter() {
       const res = await authenticatedFetch((process.env.NEXT_PUBLIC_API_BASE_URL ?? '') + '/api/mute', {
         method: 'POST',
         body: formData,
+        signal: abortController.signal,
       });
 
       if (!res.ok || !res.body) {
@@ -117,8 +119,9 @@ export default function VideoMuter() {
         return;
       }
 
-      startJob(res);
+      startJob(res, abortController);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       updateJob({ status: 'error', statusText: `ERROR: ${err.message || 'Mute request failed'}` });
     }
   };
@@ -269,12 +272,32 @@ export default function VideoMuter() {
                         <span className="tiny-label" style={{ color: 'var(--text-muted)' }}>
                           {formatSize(file.size)}
                         </span>
+                        {!processing && (
+                          <button
+                            type="button"
+                            onClick={() => setFiles(prev => prev.filter((_, i) => i !== idx))}
+                            aria-label={`Remove ${file.name}`}
+                            title="Remove file from queue"
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              color: 'var(--text-muted)',
+                              cursor: 'pointer',
+                              fontSize: '0.875rem',
+                              padding: '0 4px',
+                              lineHeight: 1,
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
                         {jobState?.downloadUrl && jobState?.status === 'complete' && (() => {
+                          const matchingGen = jobState?.generatedFiles?.at(idx);
                           const jobId = jobState.downloadUrl.split('jobId=')[1]?.split('&')[0];
                           const ext = file.name.substring(file.name.lastIndexOf('.')) || '.mp4';
                           const baseName = file.name.substring(0, file.name.lastIndexOf('.')) || file.name;
-                          const targetFile = `muted_${baseName}${ext}`;
-                          const rawHref = `/api/download?jobId=${jobId}&file=${encodeURIComponent(targetFile)}`;
+                          const targetFile = matchingGen?.name || `muted_${baseName}${ext}`;
+                          const rawHref = matchingGen?.downloadUrl || `/api/download?jobId=${jobId}&file=${encodeURIComponent(targetFile)}`;
                           const downloadHref = appendAuthToken(rawHref, sessionToken);
                           return (
                             <TooltipBottom content="Download muted file">
@@ -463,9 +486,49 @@ export default function VideoMuter() {
         <div className="progress-track-area">
           <div className="progress-meta">
             <span className="tiny-label">{statusLabel}</span>
-            <span className="mono-data" data-testid="queue-count">
-              {files.length > 0 ? `QUEUE: ${files.length.toLocaleString('en-US')} FILE${files.length !== 1 ? 'S' : ''}` : 'QUEUE: 0 FILES'}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              {processing && (
+                <button
+                  type="button"
+                  onClick={cancelJob}
+                  data-testid="cancel-job-btn"
+                  className="tiny-label"
+                  style={{
+                    color: '#ff6b6b',
+                    border: '1px solid rgba(255, 107, 107, 0.5)',
+                    background: 'rgba(255, 59, 48, 0.12)',
+                    borderRadius: '4px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                    fontWeight: 700,
+                  }}
+                >
+                  [ CANCEL ]
+                </button>
+              )}
+              {jobState?.status === 'complete' && jobState?.downloadUrl && (
+                <a
+                  href={appendAuthToken(jobState.downloadUrl, sessionToken)}
+                  download
+                  data-testid="download-all-zip-btn"
+                  className="tiny-label"
+                  style={{
+                    color: 'var(--accent)',
+                    border: '1px solid var(--accent)',
+                    background: 'rgba(255, 90, 0, 0.15)',
+                    borderRadius: '4px',
+                    padding: '4px 12px',
+                    textDecoration: 'none',
+                    fontWeight: 700,
+                  }}
+                >
+                  {jobState.downloadUrl.includes('output.zip') ? '[ BATCH DOWNLOAD (.ZIP) ]' : '[ DOWNLOAD OUTPUT ]'}
+                </a>
+              )}
+              <span className="mono-data" data-testid="queue-count">
+                {files.length > 0 ? `QUEUE: ${files.length.toLocaleString('en-US')} FILE${files.length !== 1 ? 'S' : ''}` : 'QUEUE: 0 FILES'}
+              </span>
+            </div>
           </div>
           <progress
             className="cel-progress"

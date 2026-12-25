@@ -10,6 +10,11 @@ import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
 import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import {
+  acquireWorkloadSlot,
+  assertRequestSizeAllowed,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
+import {
   parseFormDataGDriveEntries,
   resolveGoogleDriveStream,
   computeGdriveHardwareLimits,
@@ -29,6 +34,7 @@ export async function POST(req: NextRequest) {
   const masterJobId = randomUUID();
   registerJobOwner(masterJobId, session.userId);
   try {
+    assertRequestSizeAllowed(req);
     const formData = await req.formData();
     const mode = formData.get('mode') as 'remove' | 'silence' || 'remove';
     const rawFiles = formData.getAll('files') as File[];
@@ -137,7 +143,9 @@ export async function POST(req: NextRequest) {
 
     const stream = new ReadableStream({
       async start(controller) {
+        let releaseSlot: (() => void) | null = null;
         try {
+          releaseSlot = await acquireWorkloadSlot(req.signal);
           for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
@@ -243,11 +251,25 @@ export async function POST(req: NextRequest) {
             : `/api/download?jobId=${masterJobId}&file=${encodeURIComponent(files[0])}`;
           const finalFilename = zipCreated ? 'muted_videos.zip' : files[0];
 
+          const generatedFilesMeta = files.map((name) => {
+            let size = 0;
+            try {
+              // eslint-disable-next-line security/detect-non-literal-fs-filename
+              size = fs.statSync(path.join(masterDir, name)).size;
+            } catch {}
+            return {
+              name,
+              size,
+              downloadUrl: `/api/download?jobId=${masterJobId}&file=${encodeURIComponent(name)}`,
+            };
+          });
+
           if (!req.signal?.aborted) {
             controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
               status: 'complete',
               downloadUrl: finalDownloadUrl,
-              filename: finalFilename
+              filename: finalFilename,
+              files: generatedFilesMeta,
             })}\n\n`));
           }
           
@@ -265,6 +287,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {
             try {
@@ -298,6 +321,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (error instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: error.userMessage }, { status: error.status });
+    }
     if (error instanceof GDriveValidationError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }

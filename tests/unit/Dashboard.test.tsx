@@ -282,8 +282,8 @@ describe('Dashboard & System UI Suite — Deep Test Matrix', () => {
       expect(screen.getByText('CELESTIAL // SYSTEM DIAGNOSTIC')).toBeInTheDocument();
       expect(screen.getByText('SERVER OFFLINE ●')).toBeInTheDocument();
       expect(screen.getByText(/The Celestial dev server is not responding to health checks/i)).toBeInTheDocument();
-      expect(screen.getByText('$ npm run dev:supervised')).toBeInTheDocument();
-      expect(screen.getByText('$ npm run dev:restart')).toBeInTheDocument();
+      expect(screen.getByText('$ npm run dev')).toBeInTheDocument();
+      expect(screen.getByText('$ npm start')).toBeInTheDocument();
 
       const retryBtn = screen.getByTestId('server-guard-retry-now');
       const dismissBtn = screen.getByTestId('server-guard-dismiss');

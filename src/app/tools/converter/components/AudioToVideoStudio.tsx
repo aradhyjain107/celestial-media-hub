@@ -31,6 +31,14 @@ export interface AudioToVideoStudioProps {
   visualizerStyle: 'obsidian_pulse' | 'cyber_bars' | 'nebula_spectrum' | 'minimal_wave';
   /** Callback when visualizer theme is changed */
   onVisualizerStyleChange: (style: 'obsidian_pulse' | 'cyber_bars' | 'nebula_spectrum' | 'minimal_wave') => void;
+  /** Optional visualizer foreground color hex */
+  visualizerColor?: string;
+  /** Callback when visualizer foreground color changes */
+  onVisualizerColorChange?: (hex: string) => void;
+  /** Optional visualizer background color hex */
+  visualizerBg?: string;
+  /** Callback when visualizer background color changes */
+  onVisualizerBgChange?: (hex: string) => void;
   /** Toggle whether visualizer is active (overriding video playback) */
   useVisualizer: boolean;
   /** Callback to toggle procedural visualizer mode */
@@ -54,6 +62,10 @@ export function AudioToVideoStudio({
   onSyncModeChange,
   visualizerStyle,
   onVisualizerStyleChange,
+  visualizerColor = '#FF5A00',
+  onVisualizerColorChange,
+  visualizerBg = '#0A0A0C',
+  onVisualizerBgChange,
   useVisualizer,
   onToggleVisualizer,
   onClearAudio,
@@ -418,6 +430,64 @@ export function AudioToVideoStudio({
                   );
                 })}
               </div>
+
+              {isVisualizerActive && (onVisualizerColorChange || onVisualizerBgChange) && (
+                <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '10px', borderTop: '1px solid rgba(255, 255, 255, 0.06)' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', padding: '6px 8px', background: 'rgba(15, 15, 18, 0.6)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '4px', cursor: 'pointer' }}>
+                      <span className="tiny-label" style={{ fontSize: '9px' }}>ACCENT</span>
+                      <input
+                        type="color"
+                        value={visualizerColor}
+                        onChange={(e) => onVisualizerColorChange?.(e.target.value)}
+                        aria-label="Visualizer accent color"
+                        data-testid="visualizer-color-picker"
+                        style={{ width: '22px', height: '22px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', padding: '6px 8px', background: 'rgba(15, 15, 18, 0.6)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '4px', cursor: 'pointer' }}>
+                      <span className="tiny-label" style={{ fontSize: '9px' }}>BACKDROP</span>
+                      <input
+                        type="color"
+                        value={visualizerBg}
+                        onChange={(e) => onVisualizerBgChange?.(e.target.value)}
+                        aria-label="Visualizer background color"
+                        data-testid="visualizer-bg-picker"
+                        style={{ width: '22px', height: '22px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    {[
+                      { label: 'OBSIDIAN', fg: '#FF5A00', bg: '#0A0A0C' },
+                      { label: 'NEON CYAN', fg: '#00F2FE', bg: '#050814' },
+                      { label: 'EMERALD', fg: '#10B981', bg: '#06120D' },
+                      { label: 'VIOLET', fg: '#A855F7', bg: '#0B0614' },
+                    ].map((sw) => (
+                      <button
+                        key={sw.label}
+                        type="button"
+                        onClick={() => {
+                          onVisualizerColorChange?.(sw.fg);
+                          onVisualizerBgChange?.(sw.bg);
+                        }}
+                        className="mono-data"
+                        style={{
+                          padding: '3px 7px',
+                          fontSize: '9px',
+                          borderRadius: '3px',
+                          border: `1px solid ${sw.fg}55`,
+                          background: sw.bg,
+                          color: sw.fg,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {sw.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </MasterGlassCard>
         </div>

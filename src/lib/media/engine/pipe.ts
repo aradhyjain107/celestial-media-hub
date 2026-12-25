@@ -6,6 +6,8 @@ interface StreamSource {
   url: string;
   type: 'video' | 'audio';
   contentLength?: number;
+  vcodec?: string;
+  acodec?: string;
 }
 
 export interface PipeOptions {
@@ -51,8 +53,11 @@ export class CelestialStreamer {
     }
 
     if (options.outputFormat === 'mp4') {
+      const audioSource = sources.find((s) => s.type === 'audio');
+      const acodec = (audioSource?.acodec || '').toLowerCase();
+      const audioNeedsTranscode = Boolean(acodec && acodec !== 'none' && !acodec.startsWith('mp4a') && acodec !== 'aac');
       args.push(
-        '-c', 'copy', 
+        ...(audioNeedsTranscode ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k'] : ['-c', 'copy']),
         '-f', 'mp4',
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof'
       );

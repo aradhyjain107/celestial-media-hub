@@ -9,6 +9,11 @@ import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import {
+  acquireWorkloadSlot,
+  assertRequestSizeAllowed,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
+import {
   parseFormDataGDriveEntries,
   resolveGoogleDriveStream,
   computeGdriveHardwareLimits,
@@ -28,6 +33,7 @@ export async function POST(req: NextRequest) {
   const masterJobId = randomUUID();
   registerJobOwner(masterJobId, session.userId);
   try {
+    assertRequestSizeAllowed(req);
     const formData = await req.formData();
     const mode = formData.get('mode') as 'trim' | 'merge';
     const outputFormat = formData.get('outputFormat') as string || 'mp3';
@@ -147,7 +153,9 @@ export async function POST(req: NextRequest) {
 
     const stream = new ReadableStream({
       async start(controller) {
+        let releaseSlot: (() => void) | null = null;
         try {
+          releaseSlot = await acquireWorkloadSlot(req.signal);
           if (req.signal?.aborted || cleanedUp) return;
           const outputFileName = `output.${outputFormat}`;
           const outputPath = path.join(masterDir, outputFileName);
@@ -227,16 +235,37 @@ export async function POST(req: NextRequest) {
                 : Math.max(0.1, sumDuration - crossfade * (inputEntries.length - 1));
               args.push('-filter_complex', filterSteps.join(';'), '-map', '[aout]');
             } else {
-              const listPath = path.join(masterDir, 'files.txt');
-              const fileList = inputEntries.map(e => `file '${e.source.replace(/\\/g, '\\\\').replace(/'/g, "'\\''")}'`).join('\n');
-              // eslint-disable-next-line security/detect-non-literal-fs-filename
-              fs.writeFileSync(listPath, fileList);
-              
-              totalDuration = sumDuration;
-              executionTargetFile = listPath;
-              args = hasRemoteInput
-                ? ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto', '-f', 'concat', '-safe', '0', '-i', listPath]
-                : ['-f', 'concat', '-safe', '0', '-i', listPath];
+              const uniqueExts = new Set(inputEntries.map((e) => path.extname(e.displayName).toLowerCase()));
+              if (uniqueExts.size > 1 && inputEntries.length >= 2) {
+                // Mixed-format merge: normalize sample rate / format / channel layout before concat filter
+                hasFilters = true;
+                executionTargetFile = inputEntries[0].source;
+                args = [];
+                for (const e of inputEntries) {
+                  args.push(...buildFfmpegInputArgs(e.source, e.isRemote, e.remoteHeaders));
+                }
+                const normSteps = inputEntries.map(
+                  (_e, i) => `[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+                );
+                const concatInputs = inputEntries.map((_e, i) => `[a${i}]`).join('');
+                args.push(
+                  '-filter_complex',
+                  `${normSteps.join(';')};${concatInputs}concat=n=${inputEntries.length}:v=0:a=1[aout]`,
+                  '-map', '[aout]'
+                );
+                totalDuration = sumDuration;
+              } else {
+                const listPath = path.join(masterDir, 'files.txt');
+                const fileList = inputEntries.map(e => `file '${e.source.replace(/\\/g, '\\\\').replace(/'/g, "'\\''")}'`).join('\n');
+                // eslint-disable-next-line security/detect-non-literal-fs-filename
+                fs.writeFileSync(listPath, fileList);
+                
+                totalDuration = sumDuration;
+                executionTargetFile = listPath;
+                args = hasRemoteInput
+                  ? ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto', '-f', 'concat', '-safe', '0', '-i', listPath]
+                  : ['-f', 'concat', '-safe', '0', '-i', listPath];
+              }
             }
           }
 
@@ -325,6 +354,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {
             try {
@@ -358,6 +388,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: unknown) {
     if (masterJobId) cleanupJobDir(masterJobId);
+    if (error instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: error.userMessage }, { status: error.status });
+    }
     if (error instanceof GDriveValidationError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }

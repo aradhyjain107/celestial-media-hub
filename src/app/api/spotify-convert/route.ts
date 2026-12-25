@@ -8,6 +8,11 @@ import path from 'node:path';
 import { verifyAuth, registerJobOwner, verifyJobOwnership } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError, resolveSafeSseMessage } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
+import {
+  acquireWorkloadSlot,
+  assertCloudMediaCapability,
+  WorkloadLimitError,
+} from '../../../lib/system/workloadGovernor';
 
 export const dynamic = 'force-dynamic';
 
@@ -338,6 +343,7 @@ function createSpotifySSEStream(
   return new ReadableStream({
     async start(controller) {
       const encoder = new TextEncoder();
+      let releaseSlot: (() => void) | null = null;
       try {
         // Flush SSE headers immediately and keep Cloudflare/Render connections alive while yt-dlp searches.
         controller.enqueue(encoder.encode(': connected\n\n'));
@@ -355,6 +361,7 @@ function createSpotifySSEStream(
         if (typeof heartbeatTimer.unref === 'function') {
           heartbeatTimer.unref();
         }
+        releaseSlot = await acquireWorkloadSlot(signal);
 
         for (let i = 0; i < tracks.length; i++) {
           if (isCancelled || signal?.aborted || cleanedUp) break;
@@ -466,6 +473,7 @@ function createSpotifySSEStream(
           cleanedUp = true;
         }
       } finally {
+        releaseSlot?.();
         stopHeartbeat();
         (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
         if (!cleanedUp) {
@@ -551,6 +559,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
+      assertCloudMediaCapability({ kind: 'spotify', batchCount: rawTrackList.length });
 
       const jobId = randomUUID();
       registerJobOwner(jobId, session.userId);
@@ -617,6 +626,9 @@ export async function POST(req: NextRequest) {
     });
 
   } catch (error: unknown) {
+    if (error instanceof WorkloadLimitError) {
+      return NextResponse.json({ error: error.userMessage }, { status: error.status });
+    }
     if (error instanceof SpotifyCredentialError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }

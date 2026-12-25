@@ -143,6 +143,22 @@ const KNOWN_SAFE_SSE_MESSAGES: ReadonlyMap<string, string> = new Map([
     'NETWORK_ERROR',
     'Upstream extractor blocked or failed (HTTP 403 / connection error). Try again or run locally via Desktop App.',
   ],
+  [
+    'WORKLOAD_EXCEEDS_CLOUD_LIMIT',
+    'This task exceeds the 512 MB free cloud container limit (file size, duration, or batch count). Try audio-only / lower resolution / fewer items, or run Celestial Media Hub locally for unrestricted multi-hour 4K processing.',
+  ],
+  [
+    'SERVER_BUSY_LOW_MEMORY',
+    'Cloud server is currently at memory capacity processing another task. Please wait 30 seconds and retry, or run Celestial Media Hub locally.',
+  ],
+  [
+    'LIVESTREAM_UNSUPPORTED',
+    'Active live streams cannot be downloaded directly until the stream finishes. Try a completed video upload.',
+  ],
+  [
+    'FILENAME_TOO_LONG',
+    'Target media title exceeded filesystem path limits. Please retry.',
+  ],
 ]);
 
 /**
