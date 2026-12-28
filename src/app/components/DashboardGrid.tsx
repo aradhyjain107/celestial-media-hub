@@ -20,14 +20,20 @@ export function DashboardGrid({ tools }: { tools: ToolItem[] }) {
     show: {
       opacity: 1,
       transition: {
-        staggerChildren: shouldReduceMotion ? 0 : 0.05
+        staggerChildren: shouldReduceMotion ? 0 : 0.025
       }
     }
   };
 
   const itemVariant: Variants = {
-    hidden: { opacity: 0, transform: shouldReduceMotion ? 'translateY(0px)' : 'translateY(12px)' },
-    show: { opacity: 1, transform: 'translateY(0px)', transition: { duration: 0.2, ease: [0.23, 1, 0.32, 1] } }
+    hidden: { opacity: 0, y: shouldReduceMotion ? 0 : 8 },
+    show: {
+      opacity: 1,
+      y: 0,
+      transition: shouldReduceMotion
+        ? { duration: 0 }
+        : { type: 'spring', bounce: 0, duration: 0.26 }
+    }
   };
 
   return (
@@ -42,12 +48,13 @@ export function DashboardGrid({ tools }: { tools: ToolItem[] }) {
           key={t.path}
           className={idx < 2 ? 'lg:col-span-6' : 'lg:col-span-6 xl:col-span-3'}
           variants={itemVariant}
-          whileHover={shouldReduceMotion ? undefined : { y: -3 }}
-          whileTap={shouldReduceMotion ? undefined : { scale: 0.98 }}
-          transition={{ duration: 0.15, ease: [0.23, 1, 0.32, 1] }}
+          whileHover={shouldReduceMotion ? undefined : { y: -2 }}
+          whileTap={shouldReduceMotion ? undefined : { scale: 0.985 }}
+          transition={{ type: 'spring', bounce: 0, duration: 0.18 }}
         >
           <Link 
-            href={t.path} 
+            href={t.path}
+            prefetch={true}
             {...glowHandlers}
             className="cel-glow-host glass-panel master-glass-card group flex flex-col justify-between p-6 h-48 hover:border-[var(--accent)] focus-visible:border-[var(--accent)] transition-[border-color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] relative overflow-hidden cursor-pointer block" 
             style={{ textDecoration: 'none' }}

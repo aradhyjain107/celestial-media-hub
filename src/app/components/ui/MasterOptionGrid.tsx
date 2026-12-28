@@ -74,7 +74,7 @@ export function MasterOptionGrid<T extends string = string>({
               <motion.span
                 aria-hidden="true"
                 layoutId={layoutId}
-                transition={shouldReduceMotion ? { duration: 0 } : { type: 'spring', duration: 0.3, bounce: 0.15 }}
+                transition={shouldReduceMotion ? { duration: 0 } : { type: 'spring', duration: 0.24, bounce: 0 }}
                 style={{
                   position: 'absolute',
                   inset: 0,

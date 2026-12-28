@@ -69,6 +69,12 @@ function parseCgroupCpuCores(hostCores: number): number | null {
   return null;
 }
 
+let cachedCgroupStatic: {
+  limitBytes: number;
+  cgroupLowCpu: boolean;
+} | null = null;
+let cachedCgCur: { value: number | null; expiresAt: number } = { value: null, expiresAt: 0 };
+
 export function readMemoryTelemetry(): MemoryTelemetry {
   const hostMem = os.totalmem();
   const hostCores = Math.max(1, (os.cpus() || []).length);
@@ -80,27 +86,33 @@ export function readMemoryTelemetry(): MemoryTelemetry {
   let cgroupLowCpu = false;
 
   if (os.platform() === 'linux') {
-    const cgLimit =
-      parseCgroupMem(safeReadFile('/sys/fs/cgroup/memory.max'), hostMem) ??
-      parseCgroupMem(safeReadFile('/sys/fs/cgroup/memory/memory.limit_in_bytes'), hostMem);
-
-    if (cgLimit !== null) {
-      limitBytes = cgLimit;
+    if (!cachedCgroupStatic) {
+      const cgLimit =
+        parseCgroupMem(safeReadFile('/sys/fs/cgroup/memory.max'), hostMem) ??
+        parseCgroupMem(safeReadFile('/sys/fs/cgroup/memory/memory.limit_in_bytes'), hostMem);
+      const cgCores = parseCgroupCpuCores(hostCores);
+      cachedCgroupStatic = {
+        limitBytes: cgLimit !== null ? cgLimit : hostMem,
+        cgroupLowCpu: cgCores !== null && cgCores < 2,
+      };
     }
 
-    const cgCurRaw =
-      safeReadFile('/sys/fs/cgroup/memory.current') ??
-      safeReadFile('/sys/fs/cgroup/memory/memory.usage_in_bytes');
-    if (cgCurRaw) {
-      const cgCur = Number.parseInt(cgCurRaw, 10);
-      if (Number.isFinite(cgCur) && cgCur >= 0) {
-        usedBytes = Math.max(rssBytes, cgCur);
-      }
-    }
+    limitBytes = cachedCgroupStatic.limitBytes;
+    cgroupLowCpu = cachedCgroupStatic.cgroupLowCpu;
 
-    const cgCores = parseCgroupCpuCores(hostCores);
-    if (cgCores !== null && cgCores < 2) {
-      cgroupLowCpu = true;
+    const now = Date.now();
+    if (now >= cachedCgCur.expiresAt) {
+      const cgCurRaw =
+        safeReadFile('/sys/fs/cgroup/memory.current') ??
+        safeReadFile('/sys/fs/cgroup/memory/memory.usage_in_bytes');
+      const parsed = cgCurRaw ? Number.parseInt(cgCurRaw, 10) : NaN;
+      cachedCgCur = {
+        value: Number.isFinite(parsed) && parsed >= 0 ? parsed : null,
+        expiresAt: now + 1000,
+      };
+    }
+    if (cachedCgCur.value !== null) {
+      usedBytes = Math.max(rssBytes, cachedCgCur.value);
     }
   }
 

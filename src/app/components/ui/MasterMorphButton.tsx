@@ -45,9 +45,9 @@ export function MasterMorphButton({
       data-testid={testId}
       onClick={onClick}
       disabled={isInactive}
-      whileHover={canAnimate ? { scale: 1.01 } : undefined}
-      whileTap={canAnimate ? { scale: 0.97 } : undefined}
-      transition={{ duration: 0.12, ease: [0.23, 1, 0.32, 1] }}
+      whileHover={canAnimate ? { scale: 1.008 } : undefined}
+      whileTap={canAnimate ? { scale: 0.965 } : undefined}
+      transition={{ type: 'spring', bounce: 0, duration: 0.16 }}
       className={`action-btn ${className}`}
       style={{
         background: bgStyle,
@@ -60,7 +60,7 @@ export function MasterMorphButton({
         alignItems: 'center',
         justifyContent: 'center',
         gap: '8px',
-        transition: 'background-color 150ms cubic-bezier(0.23, 1, 0.32, 1), opacity 150ms cubic-bezier(0.23, 1, 0.32, 1)',
+        transition: 'background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
         ...style
       }}
     >

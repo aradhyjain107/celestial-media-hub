@@ -92,7 +92,7 @@ export function syncCursorGlowEnter(
 ): void {
   if (!canTrackCursorGlow(pointerType)) return;
   cancelPendingCursorGlow(el);
-  const rect = getElementRect(el, true);
+  const rect = getElementRect(el, false);
   writeCursorCssVars(el, rect, clientX, clientY);
 }
 

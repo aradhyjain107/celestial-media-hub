@@ -432,22 +432,44 @@ export async function probeMediaStreams(inputPath: string, extraHeaders?: string
 
 const HW_ENCODER_RE = /_(nvenc|vaapi|qsv|amf|videotoolbox|mf)$/i;
 const encoderProbeCache = new Map<string, boolean>();
+const encoderProbeInFlight = new Map<string, Promise<boolean>>();
+const compiledEncodersCache = new Map<string, Promise<Set<string>>>();
+const sharedTextEncoder = new TextEncoder();
+const MAX_STDERR_TAIL_BYTES = 16_384;
 
-function hasCompiledEncoder(encoderName: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const ffmpeg = cp.spawn(env.FFMPEG_PATH, ['-encoders']);
+function getCompiledEncoders(): Promise<Set<string>> {
+  const ffmpegPath = env.FFMPEG_PATH;
+  const cached = compiledEncodersCache.get(ffmpegPath);
+  if (cached) return cached;
+
+  const probe = new Promise<Set<string>>((resolve) => {
+    const ffmpeg = cp.spawn(ffmpegPath, ['-encoders']);
     let output = '';
-    ffmpeg.stdout.on('data', chunk => output += chunk.toString());
-    ffmpeg.stderr.on('data', chunk => output += chunk.toString());
+    ffmpeg.stdout?.on('data', chunk => { output += chunk.toString(); });
+    ffmpeg.stderr?.on('data', chunk => { output += chunk.toString(); });
 
     ffmpeg.on('close', code => {
-      if (code !== 0) return resolve(false);
-      const tokens = output.split(/\W+/);
-      resolve(tokens.includes(encoderName));
+      if (code !== 0) {
+        // Don't permanently cache transient failure
+        compiledEncodersCache.delete(ffmpegPath);
+        return resolve(new Set());
+      }
+      resolve(new Set(output.split(/\W+/).filter(Boolean)));
     });
 
-    ffmpeg.on('error', () => resolve(false));
+    ffmpeg.on('error', () => {
+      compiledEncodersCache.delete(ffmpegPath);
+      resolve(new Set());
+    });
   });
+
+  compiledEncodersCache.set(ffmpegPath, probe);
+  return probe;
+}
+
+async function hasCompiledEncoder(encoderName: string): Promise<boolean> {
+  const encoders = await getCompiledEncoders();
+  return encoders.has(encoderName);
 }
 
 function canInitializeHardwareEncoder(encoderName: string): Promise<boolean> {
@@ -489,18 +511,30 @@ export async function isEncoderAvailable(encoderName: string): Promise<boolean> 
   const cached = encoderProbeCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const compiled = await hasCompiledEncoder(encoderName);
-  if (!compiled) {
-    encoderProbeCache.set(cacheKey, false);
-    return false;
+  const inFlight = encoderProbeInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const probePromise = (async () => {
+    const compiled = await hasCompiledEncoder(encoderName);
+    if (!compiled) {
+      encoderProbeCache.set(cacheKey, false);
+      return false;
+    }
+
+    const available = HW_ENCODER_RE.test(encoderName)
+      ? await canInitializeHardwareEncoder(encoderName)
+      : true;
+
+    encoderProbeCache.set(cacheKey, available);
+    return available;
+  })();
+
+  encoderProbeInFlight.set(cacheKey, probePromise);
+  try {
+    return await probePromise;
+  } finally {
+    encoderProbeInFlight.delete(cacheKey);
   }
-
-  const available = HW_ENCODER_RE.test(encoderName)
-    ? await canInitializeHardwareEncoder(encoderName)
-    : true;
-
-  encoderProbeCache.set(cacheKey, available);
-  return available;
 }
 
 const HW_ENCODER_CANDIDATES: Record<'hevc' | 'h264' | 'av1' | 'vp9', readonly string[]> = {
@@ -564,36 +598,51 @@ export async function getMediaDuration(inputPath: string): Promise<number> {
 
 import os from 'node:os';
 
-export function getOptimalFfmpegThreads(): string {
-  if (process.env.RENDER === 'true') {
-    return '1';
+let cachedLinuxCgroupSingleThread: boolean | null = null;
+
+function isLinuxCgroupConstrained(): boolean {
+  if (cachedLinuxCgroupSingleThread !== null) return cachedLinuxCgroupSingleThread;
+  if (os.platform() !== 'linux') {
+    cachedLinuxCgroupSingleThread = false;
+    return false;
   }
-  // Respect Linux cgroup RAM/CPU quotas (e.g. Render 512 MB / 0.15 vCPU) so FFmpeg stays single-threaded and avoids OOM.
-  if (os.platform() === 'linux') {
-    try {
-      const hostMem = os.totalmem();
-      const memMaxRaw = (() => {
-        for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
-          try {
-            // eslint-disable-next-line security/detect-non-literal-fs-filename
-            const v = fs.readFileSync(p, 'utf8').trim();
-            if (v && v !== 'max') return Number.parseInt(v, 10);
-          } catch {}
-        }
-        return null;
-      })();
-      if (memMaxRaw !== null && Number.isFinite(memMaxRaw) && memMaxRaw > 0 && memMaxRaw < hostMem && memMaxRaw <= 1.5 * 1024 * 1024 * 1024) {
-        return '1';
+  let constrained = false;
+  try {
+    const hostMem = os.totalmem();
+    const memMaxRaw = (() => {
+      for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+        try {
+          // eslint-disable-next-line security/detect-non-literal-fs-filename
+          const v = fs.readFileSync(p, 'utf8').trim();
+          if (v && v !== 'max') return Number.parseInt(v, 10);
+        } catch {}
       }
+      return null;
+    })();
+    if (memMaxRaw !== null && Number.isFinite(memMaxRaw) && memMaxRaw > 0 && memMaxRaw < hostMem && memMaxRaw <= 1.5 * 1024 * 1024 * 1024) {
+      constrained = true;
+    } else {
       try {
         const cpuMax = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim();
         const [q, p] = cpuMax.split(/\s+/);
         if (q && p && q !== 'max') {
           const cores = Number.parseInt(q, 10) / Number.parseInt(p, 10);
-          if (Number.isFinite(cores) && cores < 2) return '1';
+          if (Number.isFinite(cores) && cores < 2) constrained = true;
         }
       } catch {}
-    } catch {}
+    }
+  } catch {}
+  cachedLinuxCgroupSingleThread = constrained;
+  return constrained;
+}
+
+export function getOptimalFfmpegThreads(): string {
+  if (process.env.RENDER === 'true') {
+    return '1';
+  }
+  // Respect Linux cgroup RAM/CPU quotas (e.g. Render 512 MB / 0.15 vCPU) so FFmpeg stays single-threaded and avoids OOM.
+  if (isLinuxCgroupConstrained()) {
+    return '1';
   }
 
   // On unconstrained local macOS/Windows/Linux workstations, let FFmpeg auto-thread across all CPU cores
@@ -702,21 +751,28 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
         }
         
         let stderrLog = '';
+        let lastEmittedProgress = -1;
         
         ffmpeg.stdout?.on('data', (chunk) => {
           if (isCancelled) return;
           const match = chunk.toString().match(/out_time_ms=(\d+)/);
           if (match && isFinite(duration) && duration > 0) {
             const timeMs = parseInt(match[1], 10);
-            const progress = Math.min(100, Math.max(0, (timeMs / 1000000 / duration) * 100));
-            try {
-              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ progress: Math.round(progress) })}\n\n`));
-            } catch {}
+            const progress = Math.round(Math.min(100, Math.max(0, (timeMs / 1000000 / duration) * 100)));
+            if (progress !== lastEmittedProgress) {
+              lastEmittedProgress = progress;
+              try {
+                controller.enqueue(sharedTextEncoder.encode(`data: ${JSON.stringify({ progress })}\n\n`));
+              } catch {}
+            }
           }
         });
 
         ffmpeg.stderr?.on('data', chunk => {
           stderrLog += chunk.toString();
+          if (stderrLog.length > MAX_STDERR_TAIL_BYTES) {
+            stderrLog = stderrLog.slice(-MAX_STDERR_TAIL_BYTES);
+          }
         });
 
         ffmpeg.stdout?.on('error', () => {});
@@ -752,13 +808,13 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
 
         if (!isCancelled) {
           try {
-            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ status: 'done' })}\n\n`));
+            controller.enqueue(sharedTextEncoder.encode(`data: ${JSON.stringify({ status: 'done' })}\n\n`));
           } catch {}
         }
       } catch (err: any) {
         if (!isCancelled) {
           try {
-            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error: err.message })}\n\n`));
+            controller.enqueue(sharedTextEncoder.encode(`data: ${JSON.stringify({ error: err.message })}\n\n`));
           } catch {}
         }
       } finally {

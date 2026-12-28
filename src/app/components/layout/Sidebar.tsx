@@ -157,6 +157,7 @@ export function Sidebar() {
                 <li key={item.path} style={{ width: '100%' }}>
                   <Link
                     href={item.path}
+                    prefetch={true}
                     aria-current={isActive ? 'page' : undefined}
                     style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}
                     onClick={() => setMobileOpen(false)}
@@ -164,9 +165,9 @@ export function Sidebar() {
                     <motion.div
                       className={`nav-item ${isActive ? 'active' : ''} grid-line-bottom`}
                       style={{ position: 'relative' }}
-                      whileHover={shouldReduceMotion ? undefined : { x: 4 }}
-                      whileTap={shouldReduceMotion ? undefined : { scale: 0.98 }}
-                      transition={{ duration: 0.15, ease: [0.23, 1, 0.32, 1] }}
+                      whileHover={shouldReduceMotion ? undefined : { x: 3 }}
+                      whileTap={shouldReduceMotion ? undefined : { scale: 0.985 }}
+                      transition={{ type: 'spring', bounce: 0, duration: 0.16 }}
                     >
                       {mounted && isActive && (
                         <motion.div
@@ -186,8 +187,8 @@ export function Sidebar() {
                           exit={{ opacity: 0 }}
                           transition={shouldReduceMotion ? { duration: 0 } : {
                             type: 'spring',
-                            duration: 0.35,
-                            bounce: 0.15,
+                            duration: 0.28,
+                            bounce: 0,
                           }}
                         />
                       )}

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
-import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+import { motion, useReducedMotion } from 'framer-motion';
 
 export function PageTransition({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -30,29 +30,29 @@ export function PageTransition({ children }: { children: React.ReactNode }) {
   const offset = shouldReduceMotion ? 0 : 4;
 
   return (
-    <AnimatePresence mode="popLayout" initial={false}>
-      <motion.div
-        key={pathname}
-        initial={{
-          opacity: 0,
-          y: offset,
-        }}
-        animate={{
-          opacity: 1,
-          y: 0,
-        }}
-        exit={{
-          opacity: 0,
-          y: -offset,
-        }}
-        transition={{
-          duration: shouldReduceMotion ? 0 : 0.15,
-          ease: [0.23, 1, 0.32, 1],
-        }}
-        style={{ width: '100%', height: '100%', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
-      >
-        {children}
-      </motion.div>
-    </AnimatePresence>
+    <motion.div
+      key={pathname}
+      initial={shouldReduceMotion ? false : { opacity: 0.01, y: offset }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={
+        shouldReduceMotion
+          ? { duration: 0 }
+          : {
+              opacity: { duration: 0.14, ease: [0.22, 1, 0.36, 1] },
+              y: { type: 'spring', bounce: 0, duration: 0.24 },
+            }
+      }
+      style={{
+        width: '100%',
+        height: '100%',
+        flex: 1,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        willChange: 'transform, opacity',
+      }}
+    >
+      {children}
+    </motion.div>
   );
 }

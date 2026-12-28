@@ -48,16 +48,18 @@ export function BatchQueue({ items }: { items: QueueItem[] }) {
             <motion.div 
               key={item.id} 
               layout={!shouldReduceMotion}
-              initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, x: 16 }}
+              initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, x: 12 }}
               animate={{ 
                 opacity: 1, 
                 x: 0,
-                transition: { duration: 0.2, delay: shouldReduceMotion ? 0 : index * 0.04, ease: [0.23, 1, 0.32, 1] }
+                transition: shouldReduceMotion
+                  ? { duration: 0 }
+                  : { type: 'spring', bounce: 0, duration: 0.22, delay: Math.min(index * 0.025, 0.15) }
               }}
               exit={{ 
                 opacity: 0, 
-                x: shouldReduceMotion ? 0 : -12,
-                transition: { duration: 0.15, ease: [0.23, 1, 0.32, 1] }
+                x: shouldReduceMotion ? 0 : -10,
+                transition: { duration: 0.12, ease: [0.22, 1, 0.36, 1] }
               }}
               className="form-group glass-panel" 
               style={{ padding: '12px', borderRadius: '4px', borderBottom: '1px solid var(--border)' }}
