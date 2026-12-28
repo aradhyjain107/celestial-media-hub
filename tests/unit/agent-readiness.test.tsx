@@ -378,7 +378,28 @@ describe('Agent Readiness & Protocol Compliance Suite', () => {
         })
       );
       const listJson = await listRes.json();
-      expect(listJson.result.tools).toHaveLength(6);
+      expect(listJson.result.tools).toHaveLength(16);
+      const toolNames = listJson.result.tools.map((t: any) => t.name);
+      expect(toolNames).toEqual(
+        expect.arrayContaining([
+          'celestial_list_tools',
+          'celestial_get_service_health',
+          'celestial_get_hardware_profile',
+          'celestial_estimate_compression',
+          'celestial_build_ffmpeg_command',
+          'celestial_get_api_docs',
+          'celestial_create_session',
+          'celestial_upload_media',
+          'celestial_probe_media',
+          'celestial_mute_video',
+          'celestial_compress_media',
+          'celestial_convert_media',
+          'celestial_download_social_media',
+          'celestial_trim_merge_audio',
+          'celestial_convert_spotify',
+          'celestial_manage_job',
+        ])
+      );
 
       const callRes = await mcpPOST(
         new NextRequest('https://celestial-media-hub.onrender.com/mcp', {

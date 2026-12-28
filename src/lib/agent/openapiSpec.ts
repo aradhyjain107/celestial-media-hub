@@ -71,6 +71,68 @@ export function buildOpenApiSpec(siteUrl = getSiteUrl()) {
           },
         },
       },
+      '/api/v1/media/upload': {
+        post: {
+          operationId: 'uploadAgentMediaV1',
+          summary: 'Stage a media file for agent REST or MCP processing',
+          description:
+            'Accepts multipart/form-data ("file") or application/octet-stream (with X-File-Name header) and returns a scoped mediaId and ffprobe stream metadata.',
+          tags: ['Media Processing'],
+          security: [{ BearerAuth: [] }],
+          responses: {
+            '201': { description: 'Staged media metadata including mediaId' },
+            '400': problemErrorResponse('Missing or empty upload'),
+            '401': problemErrorResponse('Authentication required'),
+            '413': problemErrorResponse('Upload exceeds container limit'),
+            '429': problemErrorResponse('Rate limit exceeded'),
+          },
+        },
+      },
+      '/api/v1/jobs': {
+        post: {
+          operationId: 'createAgentMediaJobV1',
+          summary: 'Execute any Celestial Media Hub video or audio tool as a managed job',
+          description:
+            'Dispatches mute, compress, convert (including Audio-to-Video visualizers and overlays), youtube/instagram, trim/merge, or spotify jobs with optional synchronous wait.',
+          tags: ['Media Processing'],
+          security: [{ BearerAuth: [] }],
+          responses: {
+            '200': { description: 'Job completed synchronously with authenticated download URLs' },
+            '202': { description: 'Job still processing; poll GET /api/v1/jobs?jobId=...' },
+            '400': problemErrorResponse('Invalid tool or parameters'),
+            '401': problemErrorResponse('Authentication required'),
+            '429': problemErrorResponse('Rate limit or workload limit exceeded'),
+          },
+        },
+        get: {
+          operationId: 'getAgentMediaJobsV1',
+          summary: 'List or inspect managed agent media jobs',
+          description:
+            'Returns all jobs owned by the caller, or a single job snapshot when the optional jobId query parameter is supplied (BOLA-protected).',
+          tags: ['Media Processing'],
+          security: [{ BearerAuth: [] }],
+          responses: {
+            '200': { description: 'Job snapshot or list of owned jobs' },
+            '401': problemErrorResponse('Authentication required'),
+            '403': problemErrorResponse('Forbidden — job owned by another session'),
+            '404': problemErrorResponse('Job not found or expired'),
+          },
+        },
+        delete: {
+          operationId: 'cancelAgentMediaJobV1',
+          summary: 'Cancel a running managed media job',
+          description:
+            'Aborts the running FFmpeg or yt-dlp process for the specified jobId owned by the caller.',
+          tags: ['Media Processing'],
+          security: [{ BearerAuth: [] }],
+          responses: {
+            '200': { description: 'Job cancelled' },
+            '401': problemErrorResponse('Authentication required'),
+            '403': problemErrorResponse('Forbidden — job owned by another session'),
+            '404': problemErrorResponse('Job not found or expired'),
+          },
+        },
+      },
       '/api/v1/tools': {
         get: {
           operationId: 'listStudioToolsV1',
@@ -762,7 +824,7 @@ export function buildMcpServerCard(siteUrl = getSiteUrl()) {
     name: 'io.github.aradhyjain107/celestial-media-hub',
     title: id.name,
     description:
-      'Discover Celestial Media Hub studio tools, inspect server FFmpeg/GPU encoder capabilities, estimate media compression savings, and generate FFmpeg commands over Streamable HTTP MCP.',
+      'Execute all six Celestial Media Hub video & audio tools (mute, compress, convert/A2V, youtube/instagram, trim/merge, spotify), stage/probe media, estimate real compression savings, and stream SSE progress over stateful Streamable HTTP MCP.',
     version: '2.0.0',
     websiteUrl: `${siteUrl}/`,
     repository: {
@@ -786,7 +848,7 @@ export function buildMcpRegistryManifest(siteUrl = getSiteUrl()) {
     name: 'io.github.aradhyjain107/celestial-media-hub',
     title: id.name,
     description:
-      'Discover Celestial Media Hub studio tools, inspect server FFmpeg/GPU encoder capabilities, estimate media compression savings, and generate FFmpeg commands.',
+      'Execute all six Celestial Media Hub video & audio tools, stage/probe media, estimate real compression savings, and track live jobs over stateful Streamable HTTP MCP.',
     version: '2.0.0',
     websiteUrl: `${siteUrl}/`,
     remotes: [
