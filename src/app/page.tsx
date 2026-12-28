@@ -11,8 +11,6 @@ import {
   getSiteUrl,
 } from '@/lib/agent/siteContent';
 
-export const dynamic = 'force-dynamic';
-
 const siteUrl = getSiteUrl();
 const identity = getSiteIdentity(siteUrl);
 

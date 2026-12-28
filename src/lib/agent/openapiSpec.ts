@@ -1,6 +1,20 @@
 import { getSiteIdentity, getSiteUrl } from './siteContent';
 
+const OPENAPI_SPEC_CACHE = new Map<string, ReturnType<typeof buildOpenApiSpecUncached>>();
+
 export function buildOpenApiSpec(siteUrl = getSiteUrl()) {
+  const cached = OPENAPI_SPEC_CACHE.get(siteUrl);
+  if (cached) return cached;
+  const spec = buildOpenApiSpecUncached(siteUrl);
+  if (OPENAPI_SPEC_CACHE.size >= 8) {
+    const firstKey = OPENAPI_SPEC_CACHE.keys().next().value;
+    if (firstKey !== undefined) OPENAPI_SPEC_CACHE.delete(firstKey);
+  }
+  OPENAPI_SPEC_CACHE.set(siteUrl, spec);
+  return spec;
+}
+
+function buildOpenApiSpecUncached(siteUrl = getSiteUrl()) {
   const id = getSiteIdentity(siteUrl);
 
   const problemErrorResponse = (description: string) => ({

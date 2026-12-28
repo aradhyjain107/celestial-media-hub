@@ -64,7 +64,7 @@ function classifyMcpRateBucket(items: JsonRpcRequest[]): { bucket: string; limit
 
   if (hasExec) return { bucket: 'mcp-exec', limit: 30 };
   if (hasSessionCreate) return { bucket: 'mcp-session', limit: 20 };
-  return { bucket: 'mcp-read', limit: 120 };
+  return { bucket: 'mcp-read', limit: 600 };
 }
 
 export async function POST(req: NextRequest) {
@@ -91,10 +91,40 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Per-IP sliding-window rate limiting
+  const incomingSessionId = req.headers.get('mcp-session-id');
+  const existingSession = getMcpSession(incomingSessionId);
+  const resolvedAuth = await resolveMcpRequestAuth(req);
+
+  // Per-IP sliding-window rate limiting (exec bucket partitioned by verified session/user for NAT safety)
   const clientIp = getClientIp(req);
   const { bucket, limit } = classifyMcpRateBucket(items);
-  const rl = checkRateLimit(`${clientIp}:${bucket}`, { limit, windowMs: 60_000 });
+  const ipCeiling = checkRateLimit(`${clientIp}:mcp-ip-ceiling`, { limit: 600, windowMs: 60_000 });
+  if (!ipCeiling.allowed) {
+    return NextResponse.json(
+      {
+        jsonrpc: '2.0',
+        id: Array.isArray(body) ? null : (body?.id ?? null),
+        error: {
+          code: -32029,
+          message: `IP rate limit ceiling exceeded. Retry after ${ipCeiling.retryAfter ?? 60}s.`,
+        },
+      },
+      {
+        status: 429,
+        headers: {
+          ...CORS_HEADERS,
+          'Retry-After': String(ipCeiling.retryAfter ?? 60),
+          'X-RateLimit-Limit': '600',
+          'X-RateLimit-Remaining': '0',
+        },
+      }
+    );
+  }
+  const rlKey =
+    bucket === 'mcp-exec'
+      ? `${clientIp}:${resolvedAuth?.authSession.userId || existingSession?.userId || 'anon'}:mcp-exec`
+      : `${clientIp}:${bucket}`;
+  const rl = checkRateLimit(rlKey, { limit, windowMs: 60_000 });
   if (!rl.allowed) {
     return NextResponse.json(
       {
@@ -117,12 +147,11 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const incomingSessionId = req.headers.get('mcp-session-id');
-  const existingSession = getMcpSession(incomingSessionId);
   const createdHolder: { session: McpSessionRecord | null } = { session: null };
   const ctx = {
     req,
     mcpSession: existingSession,
+    authSession: resolvedAuth?.authSession ?? null,
     onSessionCreated: (s: McpSessionRecord) => {
       createdHolder.session = s;
     },

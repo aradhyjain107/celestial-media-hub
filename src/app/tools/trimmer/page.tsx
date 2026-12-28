@@ -21,6 +21,7 @@ import {
   type GDriveResolvedMeta,
   type GDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
+import { canOffloadWavTrimInBrowser, processWavTrimOrMergeInBrowser } from '../../../lib/media/clientMediaEngine';
 
 // Helper to read a File as ArrayBuffer
 const readFileAsArrayBuffer = (file: File): Promise<ArrayBuffer> => {
@@ -244,6 +245,30 @@ export default function AudioTrimmerPage() {
     if (limitErr) {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
+    }
+
+    if (canOffloadWavTrimInBrowser(files, selectedFormat)) {
+      try {
+        updateJob({ status: 'processing', progress: 25, statusText: 'PROCESSING WAV LOCALLY (ZERO SERVER LOAD)...' });
+        const localRes = await processWavTrimOrMergeInBrowser(files, {
+          mode: mode === 'TRIM' ? 'trim' : 'merge',
+          startTime: trimStart,
+          endTime: trimEnd,
+          fadeIn,
+          fadeOut,
+          crossfade,
+        });
+        updateJob({
+          status: 'complete',
+          progress: 100,
+          statusText: 'COMPLETE // INSTANT BROWSER AUDIO',
+          downloadUrl: localRes.url,
+          generatedFiles: [{ name: localRes.filename, downloadUrl: localRes.url, size: localRes.size }],
+        });
+        return;
+      } catch {
+        // Transparently fall back to server pipeline
+      }
     }
 
     const formData = new FormData();

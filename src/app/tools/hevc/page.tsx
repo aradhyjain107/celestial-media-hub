@@ -18,6 +18,7 @@ import {
   type GDriveResolvedMeta,
   type GDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
+import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/media/clientMediaEngine';
 
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -608,6 +609,29 @@ export default function UniversalCompressorPage() {
       return;
     }
     completedSignatureRef.current = paramsSignature;
+
+    if (activeTab === 'PHOTO' && canOffloadImagesInBrowser(files, imageFormat)) {
+      try {
+        updateJob({ status: 'processing', progress: 15, statusText: 'COMPRESSING LOCALLY (ZERO SERVER LOAD)...' });
+        const localRes = await processImagesInBrowser(files, {
+          targetFormat: imageFormat,
+          quality: imageQuality,
+          maxDimension,
+          prefix: 'compressed',
+          onProgress: (pct) => updateJob({ status: 'processing', progress: pct, statusText: 'COMPRESSING LOCALLY (ZERO SERVER LOAD)...' }),
+        });
+        updateJob({
+          status: 'complete',
+          progress: 100,
+          statusText: 'COMPLETE // INSTANT BROWSER GPU',
+          downloadUrl: localRes.primaryUrl,
+          generatedFiles: localRes.generatedFiles,
+        });
+        return;
+      } catch {
+        // Transparently fall back to server pipeline
+      }
+    }
 
     const formData = new FormData();
     formData.append('videoCodec', videoCodec);

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { problemJsonResponse } from '../../../lib/agent/problemDetails';
-import { readMemoryTelemetry } from '../../../lib/system/workloadGovernor';
+import { getGovernorTelemetry, readMemoryTelemetry } from '../../../lib/system/workloadGovernor';
 
 const TOOL_ROUTES = [
   '/tools/hevc',
@@ -11,7 +11,24 @@ const TOOL_ROUTES = [
   '/tools/youtube',
 ];
 
+let cachedHealthBody: Record<string, unknown> | null = null;
+let cachedHealthStatus = 'ok';
+let cachedHealthAt = 0;
+
 export async function GET() {
+  const now = Date.now();
+  if (!process.env.VITEST && cachedHealthBody && now - cachedHealthAt < 500) {
+    return NextResponse.json(cachedHealthBody, {
+      status: 200,
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'X-Celestial-Health': cachedHealthStatus,
+        'Access-Control-Allow-Origin': '*',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      },
+    });
+  }
+
   const uptime = process.uptime();
   const mem = readMemoryTelemetry();
   const memMB = mem.rssMB;
@@ -37,11 +54,16 @@ export async function GET() {
     memoryLimitMB: mem.limitMB,
     constrained: mem.constrained,
     memStatus,
+    governor: getGovernorTelemetry(),
     nodeVersion: process.version,
     nextVersion: '14.2.35',
     timestamp,
     routes,
   };
+
+  cachedHealthBody = body;
+  cachedHealthStatus = overallStatus;
+  cachedHealthAt = now;
 
   return NextResponse.json(body, {
     status: 200,

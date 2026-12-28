@@ -20,6 +20,7 @@ import {
   checkClientGDriveLimits,
   isGDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
+import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/media/clientMediaEngine';
 
 /* ── Format definitions ── */
 const VIDEO_FORMATS = ['mp4', 'mkv', 'mov', 'webm', 'gif'] as const;
@@ -331,6 +332,28 @@ export default function UniversalConverter() {
     if (limitErr) {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
+    }
+
+    if (isImageFormat && !isGif && canOffloadImagesInBrowser(files, outputFormat)) {
+      try {
+        updateJob({ status: 'processing', progress: 15, statusText: 'PROCESSING LOCALLY (ZERO SERVER LOAD)...' });
+        const localRes = await processImagesInBrowser(files, {
+          targetFormat: outputFormat,
+          quality: 85,
+          prefix: 'converted',
+          onProgress: (pct) => updateJob({ status: 'processing', progress: pct, statusText: 'PROCESSING LOCALLY (ZERO SERVER LOAD)...' }),
+        });
+        updateJob({
+          status: 'complete',
+          progress: 100,
+          statusText: 'COMPLETE // INSTANT BROWSER GPU',
+          downloadUrl: localRes.primaryUrl,
+          generatedFiles: localRes.generatedFiles,
+        });
+        return;
+      } catch {
+        // Transparently fall back to server pipeline if browser lacks codec support
+      }
     }
 
     const formData = new FormData();

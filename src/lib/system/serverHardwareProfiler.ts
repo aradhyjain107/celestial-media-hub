@@ -53,6 +53,7 @@ export interface DeviceHardwareProfile {
 
 let cachedProfile: DeviceHardwareProfile | null = null;
 let lastProfileTime = 0;
+let inflightProfilePromise: Promise<DeviceHardwareProfile> | null = null;
 const CACHE_TTL_MS = 30_000; // Cache hardware specs for 30s (free memory refreshed)
 
 export interface LinuxContainerQuota {
@@ -175,182 +176,194 @@ export async function getServerHardwareProfile(): Promise<DeviceHardwareProfile>
     return cachedProfile;
   }
 
-  const totalCores = cgroup.cpuCores ?? hostCores;
-  const totalMemoryBytes = cgroup.memoryLimitBytes ?? hostMemoryBytes;
-  const freeBytes = cgroup.memoryLimitBytes && cgroup.memoryUsageBytes !== null
-    ? Math.max(0, cgroup.memoryLimitBytes - cgroup.memoryUsageBytes)
-    : os.freemem();
-
-  const totalMemoryGB = Math.round((totalMemoryBytes / (1024 * 1024 * 1024)) * 10) / 10;
-  const freeMemoryGB = Math.round((freeBytes / (1024 * 1024 * 1024)) * 10) / 10;
-  const architecture = os.arch();
-  const platform = os.platform();
-  const isRender = process.env.RENDER === "true";
-
-  let cpuModel = cpus[0]?.model || "Generic Processor";
-  let performanceCores: number | undefined;
-  let efficiencyCores: number | undefined;
-
-  // macOS specific hardware inspection
-  if (platform === "darwin") {
-    try {
-      const brand = execSync("sysctl -n machdep.cpu.brand_string", { timeout: 1000 }).toString().trim();
-      if (brand) cpuModel = brand;
-    } catch {}
-
-    try {
-      const pCoresStr = execSync("sysctl -n hw.perflevel0.logicalcpu", { timeout: 1000 }).toString().trim();
-      const pCores = parseInt(pCoresStr, 10);
-      if (!isNaN(pCores) && pCores > 0) {
-        performanceCores = pCores;
-      }
-    } catch {}
-
-    try {
-      const eCoresStr = execSync("sysctl -n hw.perflevel1.logicalcpu", { timeout: 1000 }).toString().trim();
-      const eCores = parseInt(eCoresStr, 10);
-      if (!isNaN(eCores) && eCores > 0) {
-        efficiencyCores = eCores;
-      }
-    } catch {}
+  if (inflightProfilePromise) {
+    return inflightProfilePromise;
   }
 
-  // Probe hardware video encoder availability
-  const [videoToolbox, nvenc, vaapi, qsv, amf] = await Promise.all([
-    isEncoderAvailable("h264_videotoolbox").catch(() => false),
-    isEncoderAvailable("h264_nvenc").catch(() => false),
-    isEncoderAvailable("h264_vaapi").catch(() => false),
-    isEncoderAvailable("h264_qsv").catch(() => false),
-    isEncoderAvailable("h264_amf").catch(() => false),
-  ]);
+  inflightProfilePromise = (async (): Promise<DeviceHardwareProfile> => {
+    const totalCores = cgroup.cpuCores ?? hostCores;
+    const totalMemoryBytes = cgroup.memoryLimitBytes ?? hostMemoryBytes;
+    const freeBytes = cgroup.memoryLimitBytes && cgroup.memoryUsageBytes !== null
+      ? Math.max(0, cgroup.memoryLimitBytes - cgroup.memoryUsageBytes)
+      : os.freemem();
 
-  const hasHwAccel = videoToolbox || nvenc || vaapi || qsv || amf;
+    const totalMemoryGB = Math.round((totalMemoryBytes / (1024 * 1024 * 1024)) * 10) / 10;
+    const freeMemoryGB = Math.round((freeBytes / (1024 * 1024 * 1024)) * 10) / 10;
+    const architecture = os.arch();
+    const platform = os.platform();
+    const isRender = process.env.RENDER === "true";
 
-  // Precision Tier Calculation
-  let tier: DeviceHardwareProfile["tier"] = "TIER_3_BALANCED";
-  let tierLabel = "BALANCED PERFORMANCE";
+    let cpuModel = cpus[0]?.model || "Generic Processor";
+    let performanceCores: number | undefined;
+    let efficiencyCores: number | undefined;
 
-  if (totalMemoryGB >= 32 || (totalMemoryGB >= 24 && totalCores >= 10)) {
-    tier = "TIER_1_ULTRA";
-    tierLabel = "ULTRA WORKSTATION";
-  } else if (totalMemoryGB >= 16 || (totalMemoryGB >= 12 && totalCores >= 8)) {
-    tier = "TIER_2_PRO";
-    tierLabel = "HIGH-PERFORMANCE PRO";
-  } else if (totalMemoryGB <= 4 || totalCores <= 2) {
-    tier = "TIER_4_ENTRY";
-    tierLabel = totalMemoryGB <= 1
-      ? (isRender ? "RENDER FREE CONTAINER (512MB)" : "CONSTRAINED CONTAINER (512MB)")
-      : "ENERGY SAVER / ENTRY";
-  } else {
-    tier = "TIER_3_BALANCED";
-    tierLabel = "STANDARD BALANCED";
-  }
+    // macOS specific hardware inspection
+    if (platform === "darwin") {
+      try {
+        const brand = execSync("sysctl -n machdep.cpu.brand_string", { timeout: 1000 }).toString().trim();
+        if (brand) cpuModel = brand;
+      } catch {}
 
-  // Precision Media-Specific Limit Calibration
-  let photoBatch = 500;
-  let audioBatch = 250;
-  let videoRemux = 100;
-  let videoEncode = 50;
-  let maxFileSizeMB = 5000;
-  let maxParallelPhoto = 4;
-  let maxParallelAudio = 2;
-  let maxParallelVideo = 1;
+      try {
+        const pCoresStr = execSync("sysctl -n hw.perflevel0.logicalcpu", { timeout: 1000 }).toString().trim();
+        const pCores = parseInt(pCoresStr, 10);
+        if (!isNaN(pCores) && pCores > 0) {
+          performanceCores = pCores;
+        }
+      } catch {}
 
-  if (tier === "TIER_1_ULTRA") {
-    photoBatch = Math.min(10000, Math.floor(totalMemoryGB * 150));   // e.g. 32GB -> 4800, 64GB -> 9600
-    audioBatch = Math.min(4000, Math.floor(totalMemoryGB * 60));     // e.g. 32GB -> 1920, 64GB -> 3840
-    videoRemux = Math.min(1500, Math.floor(totalMemoryGB * 20));     // e.g. 32GB -> 640, 64GB -> 1280
-    videoEncode = Math.min(500, Math.floor(totalMemoryGB * 8));      // e.g. 32GB -> 256, 64GB -> 500
-    maxFileSizeMB = 50000; // 50 GB
-    maxParallelPhoto = Math.min(16, Math.floor(totalCores));
-    maxParallelAudio = Math.min(8, Math.max(1, Math.floor(totalCores / 2)));
-    maxParallelVideo = hasHwAccel ? Math.min(4, Math.max(1, Math.floor(totalCores / 3))) : 2;
-  } else if (tier === "TIER_2_PRO") {
-    photoBatch = Math.min(5000, Math.max(1000, Math.floor(totalMemoryGB * 150))); // e.g. 16GB -> 2400
-    audioBatch = Math.min(2000, Math.max(500, Math.floor(totalMemoryGB * 60)));   // e.g. 16GB -> 960
-    videoRemux = Math.min(600, Math.max(200, Math.floor(totalMemoryGB * 20)));    // e.g. 16GB -> 320
-    videoEncode = Math.min(250, Math.max(100, Math.floor(totalMemoryGB * 8)));    // e.g. 16GB -> 128
-    maxFileSizeMB = 25000; // 25 GB
-    maxParallelPhoto = Math.min(8, Math.floor(totalCores));
-    maxParallelAudio = Math.min(4, Math.max(1, Math.floor(totalCores / 2)));
-    maxParallelVideo = hasHwAccel ? 2 : 1;
-  } else if (tier === "TIER_4_ENTRY") {
-    if (totalMemoryGB <= 1 || totalCores < 1) {
-      // Constrained free-tier container (e.g. Render 512 MB / 0.1 vCPU)
-      photoBatch = 100;
-      audioBatch = 40;
-      videoRemux = 15;
-      videoEncode = 5;
-      maxFileSizeMB = 250;
-      maxParallelPhoto = 1;
-      maxParallelAudio = 1;
-      maxParallelVideo = 1;
+      try {
+        const eCoresStr = execSync("sysctl -n hw.perflevel1.logicalcpu", { timeout: 1000 }).toString().trim();
+        const eCores = parseInt(eCoresStr, 10);
+        if (!isNaN(eCores) && eCores > 0) {
+          efficiencyCores = eCores;
+        }
+      } catch {}
+    }
+
+    // Probe hardware video encoder availability
+    const [videoToolbox, nvenc, vaapi, qsv, amf] = await Promise.all([
+      isEncoderAvailable("h264_videotoolbox").catch(() => false),
+      isEncoderAvailable("h264_nvenc").catch(() => false),
+      isEncoderAvailable("h264_vaapi").catch(() => false),
+      isEncoderAvailable("h264_qsv").catch(() => false),
+      isEncoderAvailable("h264_amf").catch(() => false),
+    ]);
+
+    const hasHwAccel = videoToolbox || nvenc || vaapi || qsv || amf;
+
+    // Precision Tier Calculation
+    let tier: DeviceHardwareProfile["tier"] = "TIER_3_BALANCED";
+    let tierLabel = "BALANCED PERFORMANCE";
+
+    if (totalMemoryGB >= 32 || (totalMemoryGB >= 24 && totalCores >= 10)) {
+      tier = "TIER_1_ULTRA";
+      tierLabel = "ULTRA WORKSTATION";
+    } else if (totalMemoryGB >= 16 || (totalMemoryGB >= 12 && totalCores >= 8)) {
+      tier = "TIER_2_PRO";
+      tierLabel = "HIGH-PERFORMANCE PRO";
+    } else if (totalMemoryGB <= 4 || totalCores <= 2) {
+      tier = "TIER_4_ENTRY";
+      tierLabel = totalMemoryGB <= 1
+        ? (isRender ? "RENDER FREE CONTAINER (512MB)" : "CONSTRAINED CONTAINER (512MB)")
+        : "ENERGY SAVER / ENTRY";
     } else {
-      photoBatch = 200;
-      audioBatch = 100;
-      videoRemux = 50;
-      videoEncode = 20;
-      maxFileSizeMB = 3000;
-      maxParallelPhoto = 2;
-      maxParallelAudio = 1;
+      tier = "TIER_3_BALANCED";
+      tierLabel = "STANDARD BALANCED";
+    }
+
+    // Precision Media-Specific Limit Calibration
+    let photoBatch = 500;
+    let audioBatch = 250;
+    let videoRemux = 100;
+    let videoEncode = 50;
+    let maxFileSizeMB = 5000;
+    let maxParallelPhoto = 4;
+    let maxParallelAudio = 2;
+    let maxParallelVideo = 1;
+
+    if (tier === "TIER_1_ULTRA") {
+      photoBatch = Math.min(10000, Math.floor(totalMemoryGB * 150));   // e.g. 32GB -> 4800, 64GB -> 9600
+      audioBatch = Math.min(4000, Math.floor(totalMemoryGB * 60));     // e.g. 32GB -> 1920, 64GB -> 3840
+      videoRemux = Math.min(1500, Math.floor(totalMemoryGB * 20));     // e.g. 32GB -> 640, 64GB -> 1280
+      videoEncode = Math.min(500, Math.floor(totalMemoryGB * 8));      // e.g. 32GB -> 256, 64GB -> 500
+      maxFileSizeMB = 50000; // 50 GB
+      maxParallelPhoto = Math.min(16, Math.floor(totalCores));
+      maxParallelAudio = Math.min(8, Math.max(1, Math.floor(totalCores / 2)));
+      maxParallelVideo = hasHwAccel ? Math.min(4, Math.max(1, Math.floor(totalCores / 3))) : 2;
+    } else if (tier === "TIER_2_PRO") {
+      photoBatch = Math.min(5000, Math.max(1000, Math.floor(totalMemoryGB * 150))); // e.g. 16GB -> 2400
+      audioBatch = Math.min(2000, Math.max(500, Math.floor(totalMemoryGB * 60)));   // e.g. 16GB -> 960
+      videoRemux = Math.min(600, Math.max(200, Math.floor(totalMemoryGB * 20)));    // e.g. 16GB -> 320
+      videoEncode = Math.min(250, Math.max(100, Math.floor(totalMemoryGB * 8)));    // e.g. 16GB -> 128
+      maxFileSizeMB = 25000; // 25 GB
+      maxParallelPhoto = Math.min(8, Math.floor(totalCores));
+      maxParallelAudio = Math.min(4, Math.max(1, Math.floor(totalCores / 2)));
+      maxParallelVideo = hasHwAccel ? 2 : 1;
+    } else if (tier === "TIER_4_ENTRY") {
+      if (totalMemoryGB <= 1 || totalCores < 1) {
+        // Constrained free-tier container (e.g. Render 512 MB / 0.1 vCPU)
+        photoBatch = 100;
+        audioBatch = 40;
+        videoRemux = 15;
+        videoEncode = 5;
+        maxFileSizeMB = 250;
+        maxParallelPhoto = 1;
+        maxParallelAudio = 1;
+        maxParallelVideo = 1;
+      } else {
+        photoBatch = 200;
+        audioBatch = 100;
+        videoRemux = 50;
+        videoEncode = 20;
+        maxFileSizeMB = 3000;
+        maxParallelPhoto = 2;
+        maxParallelAudio = 1;
+        maxParallelVideo = 1;
+      }
+    } else {
+      // TIER_3_BALANCED (e.g. 8GB RAM, 4-8 cores)
+      photoBatch = 1000;
+      audioBatch = 400;
+      videoRemux = 150;
+      videoEncode = 50;
+      maxFileSizeMB = 10000; // 10 GB
+      maxParallelPhoto = Math.min(4, Math.max(1, Math.floor(totalCores)));
+      maxParallelAudio = 2;
       maxParallelVideo = 1;
     }
-  } else {
-    // TIER_3_BALANCED (e.g. 8GB RAM, 4-8 cores)
-    photoBatch = 1000;
-    audioBatch = 400;
-    videoRemux = 150;
-    videoEncode = 50;
-    maxFileSizeMB = 10000; // 10 GB
-    maxParallelPhoto = Math.min(4, Math.max(1, Math.floor(totalCores)));
-    maxParallelAudio = 2;
-    maxParallelVideo = 1;
+
+    const optimalFfmpegThreads = performanceCores
+      ? Math.max(2, performanceCores)
+      : totalCores < 2
+        ? 1
+        : Math.min(8, Math.max(2, Math.floor(totalCores * 0.75)));
+
+    cachedProfile = {
+      cpuModel,
+      totalCores,
+      performanceCores,
+      efficiencyCores,
+      totalMemoryBytes,
+      totalMemoryGB,
+      freeMemoryGB,
+      architecture,
+      platform,
+      hardwareAccelerators: {
+        videoToolbox,
+        nvenc,
+        vaapi,
+        qsv,
+        amf,
+      },
+      tier,
+      tierLabel,
+      limits: {
+        maxBatchFiles: {
+          photo: photoBatch,
+          audio: audioBatch,
+          videoRemux,
+          videoEncode,
+        },
+        maxFileSizeMB,
+        maxParallelWorkers: {
+          photo: maxParallelPhoto,
+          audio: maxParallelAudio,
+          video: maxParallelVideo,
+        },
+        optimalFfmpegThreads,
+      },
+    };
+
+    lastProfileTime = Date.now();
+    return cachedProfile;
+  })();
+
+  try {
+    return await inflightProfilePromise;
+  } finally {
+    inflightProfilePromise = null;
   }
-
-  const optimalFfmpegThreads = performanceCores
-    ? Math.max(2, performanceCores)
-    : totalCores < 2
-      ? 1
-      : Math.min(8, Math.max(2, Math.floor(totalCores * 0.75)));
-
-  cachedProfile = {
-    cpuModel,
-    totalCores,
-    performanceCores,
-    efficiencyCores,
-    totalMemoryBytes,
-    totalMemoryGB,
-    freeMemoryGB,
-    architecture,
-    platform,
-    hardwareAccelerators: {
-      videoToolbox,
-      nvenc,
-      vaapi,
-      qsv,
-      amf,
-    },
-    tier,
-    tierLabel,
-    limits: {
-      maxBatchFiles: {
-        photo: photoBatch,
-        audio: audioBatch,
-        videoRemux,
-        videoEncode,
-      },
-      maxFileSizeMB,
-      maxParallelWorkers: {
-        photo: maxParallelPhoto,
-        audio: maxParallelAudio,
-        video: maxParallelVideo,
-      },
-      optimalFfmpegThreads,
-    },
-  };
-
-  lastProfileTime = now;
-  return cachedProfile;
 }
 
 /**

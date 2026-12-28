@@ -9,8 +9,10 @@ import { createJobDir, cleanupJobDir, markJobActive, markJobInactive, sanitizeFi
 import {
   acquireWorkloadSlot,
   assertCloudMediaCapability,
+  enforceScratchDiskQuota,
   readMemoryTelemetry,
   WorkloadLimitError,
+  type WorkloadLane,
 } from '../system/workloadGovernor';
 import {
   buildAudioVideoSynthesisArgs,
@@ -296,6 +298,7 @@ function finalizeOutputFiles(
 function createAndRunJob(
   opts: {
     tool: AgentJobTool;
+    lane?: WorkloadLane;
     session: AuthSession;
     mcpSession?: McpSessionRecord | null;
     siteUrl: string;
@@ -346,7 +349,7 @@ function createAndRunJob(
     let releaseSlot: (() => void) | null = null;
     try {
       updateJobProgress(job, 0, 'waiting_for_slot', 'queued');
-      releaseSlot = await acquireWorkloadSlot(abortController.signal);
+      releaseSlot = await acquireWorkloadSlot(abortController.signal, 180_000, opts.lane ?? 'heavy');
       if (abortController.signal.aborted) throw new Error('Job cancelled');
 
       updateJobProgress(job, 1, 'starting', 'processing');
@@ -366,7 +369,10 @@ function createAndRunJob(
         job.metadata = { ...(job.metadata || {}), ...result.metadata };
       }
       updateJobProgress(job, 100, 'completed', 'done');
-      job.cleanupTimer = scheduleJobDirCleanup(jobId, DOWNLOAD_TTL_MS);
+      const isConstrained = readMemoryTelemetry().constrained;
+      const ttlMs = isConstrained ? 3 * 60 * 1000 : DOWNLOAD_TTL_MS;
+      job.cleanupTimer = scheduleJobDirCleanup(jobId, ttlMs);
+      if (isConstrained) enforceScratchDiskQuota();
     } catch (err: unknown) {
       if (abortController.signal.aborted) {
         job.status = 'cancelled';
@@ -477,7 +483,8 @@ export async function stageBase64MediaUpload(opts: {
   const safeName = sanitizeFilename(opts.filename || 'upload.bin');
   const filePath = await writeInputFile(mediaId, safeName, buffer);
   registerJobOwner(mediaId, opts.session.userId);
-  scheduleJobDirCleanup(mediaId, STAGED_MEDIA_TTL_MS);
+  const ttlMs = readMemoryTelemetry().constrained ? 5 * 60 * 1000 : STAGED_MEDIA_TTL_MS;
+  scheduleJobDirCleanup(mediaId, ttlMs);
 
   const mediaInfo = await probeMediaStreams(filePath);
   return {
@@ -485,7 +492,7 @@ export async function stageBase64MediaUpload(opts: {
     filename: path.basename(filePath),
     sizeBytes: buffer.byteLength,
     mediaInfo,
-    expiresInSeconds: Math.round(STAGED_MEDIA_TTL_MS / 1000),
+    expiresInSeconds: Math.round(ttlMs / 1000),
   };
 }
 
@@ -743,7 +750,7 @@ export async function startMuteVideoJob(opts: {
   const mode = opts.mode === 'silence' ? 'silence' : 'remove';
 
   const job = createAndRunJob(
-    { tool: 'mute', session: opts.session, mcpSession: opts.mcpSession, siteUrl: opts.siteUrl, metadata: { mode } },
+    { tool: 'mute', lane: 'fast', session: opts.session, mcpSession: opts.mcpSession, siteUrl: opts.siteUrl, metadata: { mode } },
     async ({ jobId, jobDir, signal, job: activeJob }) => {
       const outputNames: string[] = [];
       for (let i = 0; i < opts.inputs.length; i++) {
@@ -959,9 +966,15 @@ export async function startConvertMediaJob(opts: {
   const visualizerColor = opts.visualizerColor && colorRe.test(opts.visualizerColor) ? opts.visualizerColor : undefined;
   const visualizerBg = opts.visualizerBg && colorRe.test(opts.visualizerBg) ? opts.visualizerBg : undefined;
 
+  const isFastConvert =
+    AUDIO_FORMATS.has(outputFormat) ||
+    IMAGE_FORMATS.has(outputFormat) ||
+    ((preset === 'auto' || preset === 'high') && !opts.visualizerStyle && !opts.companionInput && outputFormat !== 'gif');
+
   const job = createAndRunJob(
     {
       tool: 'convert',
+      lane: isFastConvert ? 'fast' : 'heavy',
       session: opts.session,
       mcpSession: opts.mcpSession,
       siteUrl: opts.siteUrl,
@@ -1312,6 +1325,7 @@ export async function startAudioTrimMergeJob(opts: {
   const job = createAndRunJob(
     {
       tool: 'trim',
+      lane: 'fast',
       session: opts.session,
       mcpSession: opts.mcpSession,
       siteUrl: opts.siteUrl,

@@ -162,7 +162,7 @@ export function middleware(req: NextRequest) {
         },
       });
     }
-    const pubLimit = checkRateLimit(`${clientIp}:public`, { limit: 120, windowMs: 60_000 });
+    const pubLimit = checkRateLimit(`${clientIp}:public`, { limit: 600, windowMs: 60_000 });
     if (!pubLimit.allowed) {
       return problemJsonResponse(
         {
@@ -252,10 +252,48 @@ export function middleware(req: NextRequest) {
   }
 
 
+  // ── Strip incoming untrusted client identity headers ────────────────────
+  const requestHeaders = new Headers(req.headers);
+  requestHeaders.delete('x-user-id');
+  requestHeaders.delete('x-user-role');
+  requestHeaders.delete('x-user-email');
+
+  // Dedicated high-capacity rate-limit bucket for anonymous session bootstrap
+  // so 100+ users behind a shared NAT/office IP can mint JWTs simultaneously.
+  if (pathname === '/api/auth/session') {
+    const authBootstrapLimit = checkRateLimit(`${clientIp}:auth-session`, { limit: 240, windowMs: 60_000 });
+    if (!authBootstrapLimit.allowed) {
+      return problemJsonResponse(
+        {
+          status: 429,
+          code: 'rate_limit_exceeded',
+          title: 'Too Many Requests',
+          error: 'Too Many Requests',
+          detail: `Session bootstrap rate limit exceeded. Please wait ${authBootstrapLimit.retryAfter} second(s) before retrying.`,
+          resolution: 'Wait for Retry-After seconds before retrying.',
+          instance: pathname,
+        },
+        {
+          'Retry-After': String(authBootstrapLimit.retryAfter ?? 60),
+          'X-RateLimit-Limit': '240',
+          'X-RateLimit-Remaining': '0',
+          'X-RateLimit-Reset': String(authBootstrapLimit.resetAt),
+        }
+      );
+    }
+    const sessionRes = NextResponse.next({
+      request: { headers: requestHeaders },
+    });
+    sessionRes.headers.set('Vary', 'Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
+    return sessionRes;
+  }
+
   // ── Rate Limiting (R7) ──────────────────────────────────────────────────
-  // Applied BEFORE auth to protect against credential-stuffing / DoS.
-  // Key: ip:routeGroup — isolates limits per-client and per-endpoint-class.
+  // Applied BEFORE auth enforcement to protect against credential-stuffing / DoS.
+  // Authenticated sessions are partitioned per verified userId so 100 users behind
+  // one shared NAT IP do not starve each other; unauthenticated floods share ip:routeGroup.
   const routeGroup = classifyRouteGroup(pathname);
+  const session = verifyAuth(req);
 
   // Isolate authenticated internal monitoring daemon requests only when a server secret is configured
   const monitoringSecret = process.env.MONITORING_SECRET?.trim();
@@ -263,9 +301,34 @@ export function middleware(req: NextRequest) {
     Boolean(monitoringSecret) &&
     req.headers.get('x-monitoring-secret') === monitoringSecret;
 
+  if (!isInternalMonitoring) {
+    const ipCeiling = checkRateLimit(`${clientIp}:ip-ceiling`, { limit: 600, windowMs: 60_000 });
+    if (!ipCeiling.allowed) {
+      return problemJsonResponse(
+        {
+          status: 429,
+          code: 'rate_limit_exceeded',
+          title: 'Too Many Requests',
+          error: 'Too Many Requests',
+          detail: `IP rate limit ceiling exceeded. Please wait ${ipCeiling.retryAfter} second(s) before retrying.`,
+          resolution: 'Wait for Retry-After seconds before retrying.',
+          instance: pathname,
+        },
+        {
+          'Retry-After': String(ipCeiling.retryAfter ?? 60),
+          'X-RateLimit-Limit': '600',
+          'X-RateLimit-Remaining': '0',
+          'X-RateLimit-Reset': String(ipCeiling.resetAt),
+        }
+      );
+    }
+  }
+
   const rateLimitKey = isInternalMonitoring
     ? `internal-monitoring:${routeGroup}`
-    : `${clientIp}:${routeGroup}`;
+    : session
+      ? `${clientIp}:${session.userId}:${routeGroup}`
+      : `${clientIp}:${routeGroup}`;
 
   const rateLimitConfig = isInternalMonitoring
     ? { limit: 1000, windowMs: 60_000 }
@@ -293,23 +356,7 @@ export function middleware(req: NextRequest) {
     );
   }
 
-  // ── Strip incoming untrusted client identity headers ────────────────────
-  const requestHeaders = new Headers(req.headers);
-  requestHeaders.delete('x-user-id');
-  requestHeaders.delete('x-user-role');
-  requestHeaders.delete('x-user-email');
-
-  // Allow rate-limited anonymous session bootstrap endpoint to issue initial JWTs
-  if (pathname === '/api/auth/session') {
-    const sessionRes = NextResponse.next({
-      request: { headers: requestHeaders },
-    });
-    sessionRes.headers.set('Vary', 'Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
-    return sessionRes;
-  }
-
   // ── Authentication (R1) ─────────────────────────────────────────────────
-  const session = verifyAuth(req);
   if (!session) {
     return problemJsonResponse({
       status: 401,

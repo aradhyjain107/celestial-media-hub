@@ -173,7 +173,7 @@ export async function authenticatedFetch(
  * Appends the active auth token to a download URL if not already present.
  */
 export function appendAuthToken(rawHref: string, tokenOverride?: string): string {
-  if (!rawHref) return rawHref;
+  if (!rawHref || rawHref.startsWith('blob:') || rawHref.startsWith('data:')) return rawHref;
   let result = rawHref;
   if (!result.includes('token=')) {
     const token = tokenOverride || getAuthTokenSync();

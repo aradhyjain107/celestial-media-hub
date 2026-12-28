@@ -90,7 +90,10 @@ export function ServerGuard() {
   useEffect(() => {
     isMounted.current = true;
     ping(); // immediate first ping
-    pingRef.current = setInterval(ping, PING_INTERVAL_MS);
+    pingRef.current = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      ping();
+    }, PING_INTERVAL_MS);
 
     return () => {
       isMounted.current = false;

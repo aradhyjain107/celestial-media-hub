@@ -295,27 +295,211 @@ export function assertCloudMediaCapability(opts: CloudMediaCapabilityOptions): v
   }
 }
 
-interface GovernorState {
-  active: number;
-  queue: Array<() => void>;
+export type WorkloadLane = 'fast' | 'heavy';
+
+export interface GovernorTelemetry {
+  activeHeavy: number;
+  activeFast: number;
+  queuedFast: number;
+  queuedHeavy: number;
+  maxQueue: number;
 }
 
-const GOVERNOR_KEY = Symbol.for('celestial.workloadGovernor');
+interface GovernorWaiter {
+  lane: WorkloadLane;
+  grant: () => void;
+}
+
+interface GovernorState {
+  activeHeavy: number;
+  activeFast: number;
+  fastQueue: GovernorWaiter[];
+  heavyQueue: GovernorWaiter[];
+  fastStreak: number;
+}
+
+const GOVERNOR_KEY = Symbol.for('celestial.workloadGovernorV2');
 
 function getGovernorState(): GovernorState {
   const g = globalThis as Record<symbol, GovernorState | undefined>;
   // eslint-disable-next-line security/detect-object-injection
   if (!g[GOVERNOR_KEY]) {
     // eslint-disable-next-line security/detect-object-injection
-    g[GOVERNOR_KEY] = { active: 0, queue: [] };
+    g[GOVERNOR_KEY] = {
+      activeHeavy: 0,
+      activeFast: 0,
+      fastQueue: [],
+      heavyQueue: [],
+      fastStreak: 0,
+    };
   }
   // eslint-disable-next-line security/detect-object-injection
   return g[GOVERNOR_KEY]!;
 }
 
+function getDirTotalSizeAndMtime(dirPath: string): { sizeBytes: number; mtimeMs: number } {
+  let sizeBytes = 0;
+  let mtimeMs = 0;
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    const st = fs.statSync(dirPath);
+    mtimeMs = st.mtimeMs;
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isFile()) {
+        try {
+          // eslint-disable-next-line security/detect-non-literal-fs-filename
+          const fst = fs.statSync(full);
+          sizeBytes += fst.size;
+          if (fst.mtimeMs > mtimeMs) mtimeMs = fst.mtimeMs;
+        } catch {
+          // Ignore individual stat errors
+        }
+      }
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+  return { sizeBytes, mtimeMs };
+}
+
+/**
+ * Enforces an LRU byte and age quota on inactive job directories inside TEMP_DIR
+ * so RAM-backed /tmp tmpfs on 512 MB containers never triggers Linux OOM (Exit 137).
+ */
+export function enforceScratchDiskQuota(
+  maxInactiveBytes: number = 140 * 1024 * 1024,
+  maxInactiveAgeMs: number = 3 * 60 * 1000
+): number {
+  const baseDir = path.resolve(env.TEMP_DIR);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename
+  if (!fs.existsSync(baseDir)) return 0;
+
+  const activeJobs = (globalThis as Record<symbol, Set<string> | undefined>)[Symbol.for('celestial.activeJobDirs')];
+  const ownerMap = (globalThis as unknown as Record<string, Map<string, unknown> | undefined>).__jobOwnerMap;
+  const now = Date.now();
+  let removed = 0;
+
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    const inactive: Array<{ name: string; fullPath: string; sizeBytes: number; mtimeMs: number }> = [];
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === 'estimate-cache') continue;
+      if (activeJobs?.has(entry.name)) continue;
+
+      const fullPath = path.resolve(baseDir, entry.name);
+      if (!fullPath.startsWith(baseDir + path.sep)) continue;
+
+      const stats = getDirTotalSizeAndMtime(fullPath);
+      if (now - stats.mtimeMs > maxInactiveAgeMs) {
+        try {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          ownerMap?.delete(entry.name);
+          removed += 1;
+        } catch {
+          // Ignore individual rm errors
+        }
+      } else {
+        inactive.push({ name: entry.name, fullPath, sizeBytes: stats.sizeBytes, mtimeMs: stats.mtimeMs });
+      }
+    }
+
+    let totalBytes = inactive.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (totalBytes > maxInactiveBytes) {
+      const targetBytes = Math.min(maxInactiveBytes, 90 * 1024 * 1024);
+      inactive.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const item of inactive) {
+        if (totalBytes <= targetBytes) break;
+        try {
+          fs.rmSync(item.fullPath, { recursive: true, force: true });
+          ownerMap?.delete(item.name);
+          totalBytes -= item.sizeBytes;
+          removed += 1;
+        } catch {
+          // Ignore individual rm errors
+        }
+      }
+    }
+  } catch {
+    // Ignore top-level errors
+  }
+
+  return removed;
+}
+
+export function getGovernorTelemetry(): GovernorTelemetry {
+  const telemetry = readMemoryTelemetry();
+  const state = getGovernorState();
+  return {
+    activeHeavy: state.activeHeavy,
+    activeFast: state.activeFast,
+    queuedFast: state.fastQueue.length,
+    queuedHeavy: state.heavyQueue.length,
+    maxQueue: telemetry.constrained ? 128 : 256,
+  };
+}
+
+function canRunLane(
+  state: GovernorState,
+  lane: WorkloadLane,
+  constrained: boolean,
+  usageRatio: number
+): boolean {
+  if (constrained) {
+    if (lane === 'heavy') {
+      return state.activeHeavy < 1 && state.activeFast === 0;
+    }
+    return (
+      (state.activeFast < 2 && state.activeHeavy === 0) ||
+      (state.activeFast < 1 && state.activeHeavy === 1 && usageRatio < 0.78)
+    );
+  }
+
+  const totalMemGB = os.totalmem() / (1024 * 1024 * 1024);
+  const maxHeavy = totalMemGB >= 24 ? 4 : totalMemGB >= 12 ? 3 : 2;
+  const maxFast = maxHeavy * 2;
+  return lane === 'heavy' ? state.activeHeavy < maxHeavy : state.activeFast < maxFast;
+}
+
+function drainQueues(): void {
+  const state = getGovernorState();
+  const telemetry = readMemoryTelemetry();
+
+  while (state.fastQueue.length > 0 || state.heavyQueue.length > 0) {
+    const fastReady = state.fastQueue.length > 0 && canRunLane(state, 'fast', telemetry.constrained, telemetry.usageRatio);
+    const heavyReady = state.heavyQueue.length > 0 && canRunLane(state, 'heavy', telemetry.constrained, telemetry.usageRatio);
+
+    if (fastReady && !(state.fastStreak >= 3 && heavyReady)) {
+      const waiter = state.fastQueue.shift();
+      if (waiter) {
+        state.fastStreak += 1;
+        waiter.grant();
+        continue;
+      }
+    }
+
+    if (heavyReady) {
+      const waiter = state.heavyQueue.shift();
+      if (waiter) {
+        state.fastStreak = 0;
+        waiter.grant();
+        continue;
+      }
+    }
+
+    break;
+  }
+}
+
 export async function acquireWorkloadSlot(
   signal?: AbortSignal,
-  timeoutMs: number = 120_000
+  timeoutMs: number = 180_000,
+  lane: WorkloadLane = 'heavy'
 ): Promise<() => void> {
   if (process.env.VITEST && !(globalThis as Record<string, unknown>).__FORCE_WORKLOAD_GOVERNOR_IN_TEST) {
     return () => {};
@@ -323,8 +507,9 @@ export async function acquireWorkloadSlot(
 
   const telemetry = readMemoryTelemetry();
   if (telemetry.constrained) {
-    sweepEstimateCacheIfNeeded(2 * 60 * 1000, 64 * 1024 * 1024);
-    if (telemetry.usageRatio > 0.90) {
+    sweepEstimateCacheIfNeeded(2 * 60 * 1000, 32 * 1024 * 1024);
+    enforceScratchDiskQuota();
+    if (telemetry.usageRatio > 0.94) {
       throw new WorkloadLimitError(
         'Cloud server is currently at memory capacity processing another task. Please wait 30 seconds and retry, or run Celestial Media Hub locally.',
         { status: 503, safeCode: 'SERVER_BUSY_LOW_MEMORY' }
@@ -332,22 +517,20 @@ export async function acquireWorkloadSlot(
     }
   }
 
-  const totalMemGB = os.totalmem() / (1024 * 1024 * 1024);
-  const maxConcurrent = telemetry.constrained ? 1 : (totalMemGB >= 24 ? 4 : totalMemGB >= 12 ? 3 : 2);
-  const maxQueue = telemetry.constrained ? 4 : 16;
-
+  const maxQueue = telemetry.constrained ? 128 : 256;
   const state = getGovernorState();
 
-  const makeRelease = (): (() => void) => {
+  const makeRelease = (assignedLane: WorkloadLane): (() => void) => {
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      state.active = Math.max(0, state.active - 1);
-      const next = state.queue.shift();
-      if (next) {
-        next();
+      if (assignedLane === 'heavy') {
+        state.activeHeavy = Math.max(0, state.activeHeavy - 1);
+      } else {
+        state.activeFast = Math.max(0, state.activeFast - 1);
       }
+      drainQueues();
     };
   };
 
@@ -355,49 +538,58 @@ export async function acquireWorkloadSlot(
     throw new Error('Request aborted before acquiring workload slot');
   }
 
-  if (state.active < maxConcurrent) {
-    state.active += 1;
-    return makeRelease();
+  if (canRunLane(state, lane, telemetry.constrained, telemetry.usageRatio)) {
+    if (lane === 'heavy') state.activeHeavy += 1;
+    else state.activeFast += 1;
+    return makeRelease(lane);
   }
 
-  if (state.queue.length >= maxQueue) {
+  if (state.fastQueue.length + state.heavyQueue.length >= maxQueue) {
     throw new WorkloadLimitError(
-      'Cloud server is currently busy processing other media tasks. Please wait a moment and retry.',
+      'Cloud server queue is temporarily full (128 active/queued tasks). Please wait a moment and retry.',
       { status: 503, safeCode: 'SERVER_BUSY_LOW_MEMORY' }
     );
   }
 
+  const targetQueue = lane === 'fast' ? state.fastQueue : state.heavyQueue;
+
   return new Promise<() => void>((resolve, reject) => {
     let settled = false;
+
+    const removeFromQueue = () => {
+      const idx = targetQueue.indexOf(waiter);
+      if (idx !== -1) targetQueue.splice(idx, 1);
+    };
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const idx = state.queue.indexOf(grant);
-      if (idx !== -1) state.queue.splice(idx, 1);
+      removeFromQueue();
       reject(new Error('Request aborted while waiting for workload slot'));
     };
 
-    const grant = () => {
-      if (settled) {
-        const next = state.queue.shift();
-        if (next) next();
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      state.active += 1;
-      resolve(makeRelease());
+    const waiter: GovernorWaiter = {
+      lane,
+      grant: () => {
+        if (settled) {
+          drainQueues();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (lane === 'heavy') state.activeHeavy += 1;
+        else state.activeFast += 1;
+        resolve(makeRelease(lane));
+      },
     };
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
-      const idx = state.queue.indexOf(grant);
-      if (idx !== -1) state.queue.splice(idx, 1);
+      removeFromQueue();
       reject(
         new WorkloadLimitError(
           'Timed out waiting for an available processing slot. Please try again shortly.',
@@ -408,6 +600,6 @@ export async function acquireWorkloadSlot(
     if (typeof timer.unref === 'function') timer.unref();
 
     signal?.addEventListener('abort', onAbort, { once: true });
-    state.queue.push(grant);
+    targetQueue.push(waiter);
   });
 }

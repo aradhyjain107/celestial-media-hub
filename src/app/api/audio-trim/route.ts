@@ -155,7 +155,7 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
-          releaseSlot = await acquireWorkloadSlot(req.signal);
+          releaseSlot = await acquireWorkloadSlot(req.signal, 180_000, 'fast');
           if (req.signal?.aborted || cleanedUp) return;
           const outputFileName = `output.${outputFormat}`;
           const outputPath = path.join(masterDir, outputFileName);

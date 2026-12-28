@@ -145,7 +145,7 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
-          releaseSlot = await acquireWorkloadSlot(req.signal);
+          releaseSlot = await acquireWorkloadSlot(req.signal, 180_000, 'fast');
           for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
