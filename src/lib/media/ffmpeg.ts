@@ -364,70 +364,200 @@ export function buildFfmpegInputArgs(source: string, isRemote: boolean, remoteHe
   ];
 }
 
-export async function probeMediaStreams(inputPath: string, extraHeaders?: string): Promise<MediaStreamInfo> {
+const probeCache = new Map<string, MediaStreamInfo>();
+const MAX_PROBE_CACHE = 256;
+let activeProbes = 0;
+const probeWaiters: Array<() => void> = [];
+
+function acquireProbeSlot(): Promise<() => void> {
+  const maxProbes = getOptimalFfmpegThreads() === '1' ? 1 : 8;
+  const makeRelease = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeProbes = Math.max(0, activeProbes - 1);
+      const next = probeWaiters.shift();
+      if (next) next();
+    };
+  };
+
+  if (activeProbes < maxProbes) {
+    activeProbes += 1;
+    return Promise.resolve(makeRelease());
+  }
+
   return new Promise((resolve) => {
-    const ffprobePath = getFfprobePath();
-    const probeArgs = [
-      '-v', 'quiet',
-      '-print_format', 'json',
-      '-show_format',
-      '-show_streams',
-      ...(extraHeaders ? ['-headers', extraHeaders] : []),
-      inputPath,
-    ];
-    const ffprobe = cp.spawn(ffprobePath, probeArgs);
-
-    const isRemote = inputPath.startsWith('https://') || inputPath.startsWith('http://');
-    const timeoutTimer = isRemote
-      ? setTimeout(() => {
-          try { ffprobe.kill('SIGKILL'); } catch {}
-          resolve({ hasVideo: false, hasAudio: false, duration: 0 });
-        }, 15_000)
-      : null;
-    if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
-      timeoutTimer.unref();
-    }
-
-    let output = '';
-    ffprobe.stdout.on('data', chunk => output += chunk.toString());
-
-    ffprobe.on('close', code => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (code !== 0) {
-        return resolve({ hasVideo: false, hasAudio: false, duration: 0 });
-      }
-      try {
-        const data = JSON.parse(output);
-        const streams = data.streams || [];
-        const format = data.format || {};
-
-        const videoStream = streams.find((s: any) => s.codec_type === 'video');
-        const audioStream = streams.find((s: any) => s.codec_type === 'audio');
-
-        let duration = parseFloat(format.duration);
-        if (!isFinite(duration) || duration <= 0) {
-          const streamWithDur = streams.find((s: any) => isFinite(parseFloat(s.duration)) && parseFloat(s.duration) > 0);
-          duration = streamWithDur ? parseFloat(streamWithDur.duration) : 0;
-        }
-
-        resolve({
-          hasVideo: !!videoStream,
-          hasAudio: !!audioStream,
-          videoCodec: videoStream?.codec_name,
-          audioCodec: audioStream?.codec_name,
-          duration: isFinite(duration) && duration > 0 ? duration : 0,
-          formatName: format.format_name,
-        });
-      } catch {
-        resolve({ hasVideo: false, hasAudio: false, duration: 0 });
-      }
-    });
-
-    ffprobe.on('error', () => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+    probeWaiters.push(() => {
+      activeProbes += 1;
+      resolve(makeRelease());
     });
   });
+}
+
+function setProbeCache(key: string, info: MediaStreamInfo): void {
+  if (probeCache.size >= MAX_PROBE_CACHE) {
+    const firstKey = probeCache.keys().next().value;
+    if (firstKey !== undefined) probeCache.delete(firstKey);
+  }
+  probeCache.set(key, info);
+}
+
+async function tryFastProbeWav(filePath: string, fileSize: number): Promise<MediaStreamInfo | null> {
+  if (fileSize < 44 || path.extname(filePath).toLowerCase() !== '.wav') return null;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    handle = await fs.promises.open(filePath, 'r');
+    const headerLen = Math.min(256, fileSize);
+    const buf = Buffer.alloc(headerLen);
+    const { bytesRead } = await handle.read(buf, 0, headerLen, 0);
+    if (bytesRead < 44) return null;
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+
+    let offset = 12;
+    let audioFormat = 0;
+    let byteRate = 0;
+    let bitsPerSample = 16;
+    let dataBytes = -1;
+
+    while (offset + 8 <= bytesRead) {
+      const chunkId = buf.toString('ascii', offset, offset + 4);
+      const chunkSize = buf.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+
+      if (chunkId === 'fmt ' && dataStart + 16 <= bytesRead) {
+        audioFormat = buf.readUInt16LE(dataStart);
+        byteRate = buf.readUInt32LE(dataStart + 8);
+        bitsPerSample = buf.readUInt16LE(dataStart + 14);
+      } else if (chunkId === 'data') {
+        dataBytes = chunkSize;
+        break;
+      }
+
+      if (chunkSize === 0 && chunkId !== 'data') break;
+      offset = dataStart + chunkSize + (chunkSize % 2);
+    }
+
+    if (audioFormat !== 1 || byteRate <= 0) return null;
+    const effectiveBytes = dataBytes >= 0 ? dataBytes : Math.max(0, fileSize - 44);
+    const duration = effectiveBytes / byteRate;
+    const audioCodec =
+      bitsPerSample === 24 ? 'pcm_s24le' : bitsPerSample === 32 ? 'pcm_s32le' : 'pcm_s16le';
+
+    return {
+      hasVideo: false,
+      hasAudio: true,
+      audioCodec,
+      duration: isFinite(duration) && duration > 0 ? duration : 0,
+      formatName: 'wav',
+    };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+export async function probeMediaStreams(inputPath: string, extraHeaders?: string): Promise<MediaStreamInfo> {
+  const isRemote = inputPath.startsWith('https://') || inputPath.startsWith('http://');
+  const useFastPath = !process.env.VITEST && !isRemote && !extraHeaders;
+  let cacheKey: string | null = null;
+
+  if (useFastPath) {
+    try {
+      // eslint-disable-next-line security/detect-non-literal-fs-filename
+      const st = await fs.promises.stat(inputPath);
+      if (st.isFile()) {
+        cacheKey = `${inputPath}:${st.size}:${st.mtimeMs}`;
+        const cached = probeCache.get(cacheKey);
+        if (cached) return cached;
+
+        const fastWav = await tryFastProbeWav(inputPath, st.size);
+        if (fastWav) {
+          setProbeCache(cacheKey, fastWav);
+          return fastWav;
+        }
+      }
+    } catch {
+      // Fall through to ffprobe
+    }
+  }
+
+  const releaseProbe = !process.env.VITEST ? await acquireProbeSlot() : () => {};
+  try {
+    const result = await new Promise<MediaStreamInfo>((resolve) => {
+      const ffprobePath = getFfprobePath();
+      const probeArgs = [
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_format',
+        '-show_streams',
+        ...(extraHeaders ? ['-headers', extraHeaders] : []),
+        inputPath,
+      ];
+      const ffprobe = cp.spawn(ffprobePath, probeArgs);
+
+      const timeoutTimer = isRemote
+        ? setTimeout(() => {
+            try { ffprobe.kill('SIGKILL'); } catch {}
+            resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+          }, 15_000)
+        : null;
+      if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
+
+      let output = '';
+      ffprobe.stdout.on('data', chunk => output += chunk.toString());
+
+      ffprobe.on('close', code => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (code !== 0) {
+          return resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+        }
+        try {
+          const data = JSON.parse(output);
+          const streams = data.streams || [];
+          const format = data.format || {};
+
+          const videoStream = streams.find((s: any) => s.codec_type === 'video');
+          const audioStream = streams.find((s: any) => s.codec_type === 'audio');
+
+          let duration = parseFloat(format.duration);
+          if (!isFinite(duration) || duration <= 0) {
+            const streamWithDur = streams.find((s: any) => isFinite(parseFloat(s.duration)) && parseFloat(s.duration) > 0);
+            duration = streamWithDur ? parseFloat(streamWithDur.duration) : 0;
+          }
+
+          resolve({
+            hasVideo: !!videoStream,
+            hasAudio: !!audioStream,
+            videoCodec: videoStream?.codec_name,
+            audioCodec: audioStream?.codec_name,
+            duration: isFinite(duration) && duration > 0 ? duration : 0,
+            formatName: format.format_name,
+          });
+        } catch {
+          resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+        }
+      });
+
+      ffprobe.on('error', () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        resolve({ hasVideo: false, hasAudio: false, duration: 0 });
+      });
+    });
+
+    if (cacheKey && (result.hasVideo || result.hasAudio || result.duration > 0)) {
+      setProbeCache(cacheKey, result);
+    }
+    return result;
+  } finally {
+    releaseProbe();
+  }
 }
 
 const HW_ENCODER_RE = /_(nvenc|vaapi|qsv|amf|videotoolbox|mf)$/i;

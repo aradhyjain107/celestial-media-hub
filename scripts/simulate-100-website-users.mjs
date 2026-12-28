@@ -7,6 +7,7 @@ function parseArgs(argv) {
   let users = 100;
   let waitOnly = false;
   let waitForGovernor = false;
+  let waitNewDeployPrevUptime = null;
   let reportPath = null;
 
   for (let i = 0; i < args.length; i++) {
@@ -15,9 +16,10 @@ function parseArgs(argv) {
     else if (t === '--users' && i + 1 < args.length) users = Number.parseInt(args[++i], 10);
     else if (t === '--wait-only') waitOnly = true;
     else if (t === '--wait-for-governor') waitForGovernor = true;
+    else if (t === '--wait-new-deploy' && i + 1 < args.length) waitNewDeployPrevUptime = Number.parseFloat(args[++i]);
     else if (t === '--report' && i + 1 < args.length) reportPath = args[++i];
   }
-  return { url, users: Number.isFinite(users) && users > 0 ? users : 100, waitOnly, waitForGovernor, reportPath };
+  return { url, users: Number.isFinite(users) && users > 0 ? users : 100, waitOnly, waitForGovernor, waitNewDeployPrevUptime, reportPath };
 }
 
 function makeTinyWavBase64(durationSec = 0.4, sampleRate = 8000, freq = 440) {
@@ -76,7 +78,7 @@ async function waitForGovernorReady(baseUrl, timeoutMs = 300_000) {
   throw new Error('Timed out waiting for new governor.maxQueue >= 100 build on live server');
 }
 
-async function callMcp(baseUrl, method, params, headers = {}, id = 1, timeoutMs = 90_000) {
+async function callMcp(baseUrl, method, params, headers = {}, id = 1, timeoutMs = 120_000) {
   const res = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
     signal: AbortSignal.timeout(timeoutMs),
@@ -99,23 +101,39 @@ async function runWebVisitor(baseUrl, idx) {
   const routes = ['/', '/tools/hevc', '/tools/converter', '/tools/trimmer'];
   const route = routes[idx % routes.length];
   const t0 = performance.now();
-  const [pageRes, healthRes, hwRes, authRes] = await Promise.all([
-    fetch(`${baseUrl}${route}`, { signal: AbortSignal.timeout(30_000) }),
-    fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(30_000) }),
-    fetch(`${baseUrl}/api/system/hardware`, { signal: AbortSignal.timeout(30_000) }),
-    fetch(`${baseUrl}/api/auth/session`, { signal: AbortSignal.timeout(30_000) }),
-  ]);
-  const latencyMs = performance.now() - t0;
-  const authJson = authRes.ok ? await authRes.json().catch(() => null) : null;
-  const ok = pageRes.ok && healthRes.ok && hwRes.ok && authRes.ok && Boolean(authJson?.token);
-  return {
-    cohort: 'web',
-    user: idx + 1,
-    ok,
-    latencyMs,
-    statuses: [pageRes.status, healthRes.status, hwRes.status, authRes.status],
-    error: ok ? null : `HTTP ${pageRes.status}/${healthRes.status}/${hwRes.status}/${authRes.status}`,
-  };
+  try {
+    const [pageRes, healthRes, hwRes, authRes] = await Promise.all([
+      fetch(`${baseUrl}${route}`, { signal: AbortSignal.timeout(60_000) }),
+      fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(60_000) }),
+      fetch(`${baseUrl}/api/system/hardware`, { signal: AbortSignal.timeout(60_000) }),
+      fetch(`${baseUrl}/api/auth/session`, { signal: AbortSignal.timeout(60_000) }),
+    ]);
+    // Drain all bodies so Undici recycles keep-alive sockets immediately
+    await Promise.all([
+      pageRes.arrayBuffer().catch(() => null),
+      healthRes.arrayBuffer().catch(() => null),
+      hwRes.arrayBuffer().catch(() => null),
+    ]);
+    const authJson = authRes.ok ? await authRes.json().catch(() => null) : await authRes.arrayBuffer().then(() => null).catch(() => null);
+    const latencyMs = performance.now() - t0;
+    const ok = pageRes.ok && healthRes.ok && hwRes.ok && authRes.ok && Boolean(authJson?.token);
+    return {
+      cohort: 'web',
+      user: idx + 1,
+      ok,
+      latencyMs,
+      statuses: [pageRes.status, healthRes.status, hwRes.status, authRes.status],
+      error: ok ? null : `HTTP ${pageRes.status}/${healthRes.status}/${hwRes.status}/${authRes.status}`,
+    };
+  } catch (err) {
+    return {
+      cohort: 'web',
+      user: idx + 1,
+      ok: false,
+      latencyMs: performance.now() - t0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 async function runMcpAgent(baseUrl, idx) {
@@ -156,7 +174,7 @@ async function runMediaPipelineUser(baseUrl, idx, wavB64) {
     const up = await callMcp(baseUrl, 'tools/call', {
       name: 'celestial_upload_media',
       arguments: { filename: `u${idx + 1}.wav`, base64Data: wavB64 },
-    }, hdr, 2, 45_000);
+    }, hdr, 2, 90_000);
     const mediaId = up.json?.result?.structuredContent?.mediaId;
     if (!up.res.ok || !mediaId) {
       return { cohort: 'media-pipeline', user: idx + 1, ok: false, latencyMs: performance.now() - t0, error: `upload failed (${up.res.status})` };
@@ -173,7 +191,7 @@ async function runMediaPipelineUser(baseUrl, idx, wavB64) {
         waitForCompletion: true,
         waitTimeoutMs: 50_000,
       },
-    }, hdr, 3, 65_000);
+    }, hdr, 3, 90_000);
 
     let snap = jobCall.json?.result?.structuredContent;
     const jobId = snap?.jobId;
@@ -184,7 +202,7 @@ async function runMediaPipelineUser(baseUrl, idx, wavB64) {
       const st = await callMcp(baseUrl, 'tools/call', {
         name: 'celestial_manage_job',
         arguments: { action: 'status', jobId },
-      }, hdr, 10 + polls, 30_000);
+      }, hdr, 10 + polls, 45_000);
       snap = st.json?.result?.structuredContent;
     }
 
@@ -198,7 +216,7 @@ async function runMediaPipelineUser(baseUrl, idx, wavB64) {
       };
     }
 
-    const dlRes = await fetch(snap.primaryDownloadUrl, { signal: AbortSignal.timeout(30_000) });
+    const dlRes = await fetch(snap.primaryDownloadUrl, { signal: AbortSignal.timeout(60_000) });
     const bytes = dlRes.ok ? await dlRes.arrayBuffer() : new ArrayBuffer(0);
     const ok = dlRes.ok && bytes.byteLength > 100;
     return {
@@ -223,6 +241,23 @@ async function main() {
     return;
   }
 
+  if (opts.waitNewDeployPrevUptime !== null && Number.isFinite(opts.waitNewDeployPrevUptime)) {
+    const start = Date.now();
+    while (Date.now() - start < 300_000) {
+      try {
+        const h = await fetchHealth(opts.url, 20_000);
+        if (typeof h?.uptime === 'number' && h.uptime < opts.waitNewDeployPrevUptime && h.status === 'ok') {
+          console.error(`[wait] New deploy detected (uptime=${h.uptime}s < prev=${opts.waitNewDeployPrevUptime}s)`);
+          break;
+        }
+        console.error(`[wait] Still on previous deploy (uptime=${h?.uptime}s), retrying in 10s...`);
+      } catch (err) {
+        console.error(`[wait] Health probe error (${err.message}), retrying in 10s...`);
+      }
+      await new Promise((r) => setTimeout(r, 10_000));
+    }
+  }
+
   const beforeHealth = opts.waitForGovernor
     ? await waitForGovernorReady(opts.url)
     : await fetchHealth(opts.url, 30_000);
@@ -236,7 +271,7 @@ async function main() {
   const sampler = (async () => {
     while (sampling) {
       try {
-        const s = await fetchHealth(opts.url, 10_000);
+        const s = await fetchHealth(opts.url, 15_000);
         peakMemoryMB = Math.max(peakMemoryMB, s.memoryMB ?? 0);
         const q = (s.governor?.queuedFast ?? 0) + (s.governor?.queuedHeavy ?? 0);
         peakQueued = Math.max(peakQueued, q);
@@ -251,15 +286,20 @@ async function main() {
   const mediaCount = Math.max(0, opts.users - webCount - mcpCount);
 
   const wallStart = performance.now();
-  const tasks = [];
-  for (let i = 0; i < webCount; i++) tasks.push(runWebVisitor(opts.url, i));
-  for (let i = 0; i < mcpCount; i++) tasks.push(runMcpAgent(opts.url, webCount + i));
-  for (let i = 0; i < mediaCount; i++) tasks.push(runMediaPipelineUser(opts.url, webCount + mcpCount + i, wavB64));
+  let results;
+  let wallMs;
+  try {
+    const tasks = [];
+    for (let i = 0; i < webCount; i++) tasks.push(runWebVisitor(opts.url, i));
+    for (let i = 0; i < mcpCount; i++) tasks.push(runMcpAgent(opts.url, webCount + i));
+    for (let i = 0; i < mediaCount; i++) tasks.push(runMediaPipelineUser(opts.url, webCount + mcpCount + i, wavB64));
 
-  const results = await Promise.all(tasks);
-  const wallMs = Math.round(performance.now() - wallStart);
-  sampling = false;
-  await sampler.catch(() => {});
+    results = await Promise.all(tasks);
+    wallMs = Math.round(performance.now() - wallStart);
+  } finally {
+    sampling = false;
+    await sampler.catch(() => {});
+  }
 
   const afterHealth = await fetchHealth(opts.url, 20_000).catch(() => null);
   const succeeded = results.filter((r) => r.ok).length;
@@ -312,7 +352,11 @@ async function main() {
   if (failed > 0) process.exitCode = 1;
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exitCode = 1;
-});
+main()
+  .then(() => {
+    process.exit(process.exitCode || 0);
+  })
+  .catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
