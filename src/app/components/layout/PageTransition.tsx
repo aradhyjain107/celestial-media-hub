@@ -49,7 +49,6 @@ export function PageTransition({ children }: { children: React.ReactNode }) {
         minHeight: 0,
         display: 'flex',
         flexDirection: 'column',
-        willChange: 'transform, opacity',
       }}
     >
       {children}

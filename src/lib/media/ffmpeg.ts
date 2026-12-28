@@ -752,19 +752,35 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
         
         let stderrLog = '';
         let lastEmittedProgress = -1;
-        
-        ffmpeg.stdout?.on('data', (chunk) => {
-          if (isCancelled) return;
-          const match = chunk.toString().match(/out_time_ms=(\d+)/);
-          if (match && isFinite(duration) && duration > 0) {
-            const timeMs = parseInt(match[1], 10);
-            const progress = Math.round(Math.min(100, Math.max(0, (timeMs / 1000000 / duration) * 100)));
+        let progressBuffer = '';
+
+        const emitProgressFromText = (text: string) => {
+          if (!isFinite(duration) || duration <= 0) return;
+          let lastTimeMs = -1;
+          const re = /out_time_ms=(\d+)/g;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(text)) !== null) {
+            lastTimeMs = parseInt(m[1], 10);
+          }
+          if (lastTimeMs >= 0) {
+            const progress = Math.round(Math.min(100, Math.max(0, (lastTimeMs / 1000000 / duration) * 100)));
             if (progress !== lastEmittedProgress) {
               lastEmittedProgress = progress;
               try {
                 controller.enqueue(sharedTextEncoder.encode(`data: ${JSON.stringify({ progress })}\n\n`));
               } catch {}
             }
+          }
+        };
+
+        ffmpeg.stdout?.on('data', (chunk) => {
+          if (isCancelled) return;
+          progressBuffer += chunk.toString();
+          const lastNewline = progressBuffer.lastIndexOf('\n');
+          if (lastNewline !== -1) {
+            const complete = progressBuffer.slice(0, lastNewline);
+            progressBuffer = progressBuffer.slice(lastNewline + 1);
+            emitProgressFromText(complete);
           }
         });
 
@@ -789,9 +805,14 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
               resolve(null);
               return;
             }
+            if (progressBuffer) {
+              emitProgressFromText(progressBuffer);
+              progressBuffer = '';
+            }
             if (code !== 0) {
               console.error('executeFfmpeg failed code:', code, 'stderr:', stderrLog);
-              reject(new Error(`FFmpeg error: ${stderrLog.substring(0, 200)}`));
+              const errorSnippet = stderrLog.length > 200 ? stderrLog.slice(-200).trim() : stderrLog;
+              reject(new Error(`FFmpeg error: ${errorSnippet}`));
             } else {
               resolve(null);
             }

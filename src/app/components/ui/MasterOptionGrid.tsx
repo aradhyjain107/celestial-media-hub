@@ -66,7 +66,7 @@ export function MasterOptionGrid<T extends string = string>({
               alignItems: 'center',
               justifyContent: 'center',
               gap: '6px',
-              transition: 'color 150ms cubic-bezier(0.23, 1, 0.32, 1), background-color 150ms cubic-bezier(0.23, 1, 0.32, 1)',
+              transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms cubic-bezier(0.22, 1, 0.36, 1)',
               boxShadow: isSelected ? '0 0 10px rgba(255, 90, 0, 0.2)' : 'none'
             }}
           >
