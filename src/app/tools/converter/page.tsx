@@ -81,19 +81,16 @@ interface ConverterOptionTileProps {
 }
 
 const ConverterOptionTile = React.forwardRef<HTMLButtonElement, ConverterOptionTileProps>(function ConverterOptionTile(
-  { label, isSelected, onClick, testId, ariaLabel, reducedMotion, delay = 0, style, ...rest },
+  { label, isSelected, onClick, testId, ariaLabel, reducedMotion: _reducedMotion, delay: _delay = 0, style, ...rest },
   ref
 ) {
+  void _reducedMotion;
+  void _delay;
   return (
-    <motion.button
+    <button
       ref={ref}
       type="button"
       {...rest}
-      initial={reducedMotion ? false : { opacity: 0, scale: 0.95 }}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={reducedMotion ? { duration: 0 } : { duration: 0.12, delay }}
-      whileHover={reducedMotion ? undefined : { scale: 1.05 }}
-      whileTap={reducedMotion ? undefined : { scale: 0.94 }}
       onClick={onClick}
       data-testid={testId}
       aria-pressed={isSelected}
@@ -120,12 +117,12 @@ const ConverterOptionTile = React.forwardRef<HTMLButtonElement, ConverterOptionT
         overflow: 'hidden',
         textOverflow: 'ellipsis',
         whiteSpace: 'nowrap',
-        transition: 'border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease',
+        transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1)',
         ...style,
       }}
     >
       {label}
-    </motion.button>
+    </button>
   );
 });
 
@@ -801,7 +798,7 @@ export default function UniversalConverter() {
                         color: isSelected ? 'var(--accent)' : isTabDisabled ? 'rgba(255, 255, 255, 0.2)' : 'var(--text-muted)',
                         cursor: isTabDisabled ? 'not-allowed' : 'pointer',
                         borderRadius: '6px',
-                        transition: 'color 0.2s ease, opacity 0.2s ease',
+                        transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -850,7 +847,7 @@ export default function UniversalConverter() {
                   initial={shouldReduceMotion ? false : { opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                  transition={shouldReduceMotion ? { duration: 0 } : { duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+                  transition={shouldReduceMotion ? { duration: 0 } : { duration: 0.11, ease: [0.22, 1, 0.36, 1] }}
                   style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(54px, 1fr))', gap: '6px', padding: '4px 2px' }}
                   data-testid="format-grid"
                 >

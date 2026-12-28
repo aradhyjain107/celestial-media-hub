@@ -46,26 +46,22 @@ function HevcOptionGrid<T extends string>({
   items,
   selected,
   onSelect,
-  reducedMotion,
+  reducedMotion: _reducedMotion,
 }: {
   items: readonly HevcOptionItem<T>[];
   selected: T;
   onSelect: (val: T) => void;
   reducedMotion: boolean;
 }) {
+  void _reducedMotion;
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(72px, 1fr))', gap: '6px', padding: '4px 2px' }}>
-      {items.map((item, idx) => {
+      {items.map((item) => {
         const isSel = selected === item.value;
         return (
-          <motion.button
+          <button
             key={item.value}
             type="button"
-            initial={reducedMotion ? false : { opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={reducedMotion ? { duration: 0 } : { duration: 0.12, delay: idx * 0.02 }}
-            whileHover={reducedMotion ? undefined : { scale: 1.05 }}
-            whileTap={reducedMotion ? undefined : { scale: 0.94 }}
             onClick={() => onSelect(item.value)}
             aria-pressed={isSel}
             data-testid={item.testId}
@@ -87,11 +83,11 @@ function HevcOptionGrid<T extends string>({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              transition: 'border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease',
+              transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1)',
             }}
           >
             {item.label}
-          </motion.button>
+          </button>
         );
       })}
     </div>
@@ -985,7 +981,7 @@ export default function UniversalCompressorPage() {
                       color: isSelected ? 'var(--accent)' : isTabDisabled ? 'rgba(255, 255, 255, 0.2)' : 'var(--text-muted)',
                       cursor: isTabDisabled ? 'not-allowed' : 'pointer',
                       borderRadius: '6px',
-                      transition: 'color 0.2s ease, opacity 0.2s ease',
+                      transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -1030,7 +1026,7 @@ export default function UniversalCompressorPage() {
                 initial={shouldReduceMotion ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-                transition={{ duration: shouldReduceMotion ? 0 : 0.18, ease: [0.23, 1, 0.32, 1] }}
+                transition={{ duration: shouldReduceMotion ? 0 : 0.11, ease: [0.22, 1, 0.36, 1] }}
                 style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}
               >
                 <div className="form-group">
@@ -1155,7 +1151,7 @@ export default function UniversalCompressorPage() {
                 initial={shouldReduceMotion ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-                transition={{ duration: shouldReduceMotion ? 0 : 0.18, ease: [0.23, 1, 0.32, 1] }}
+                transition={{ duration: shouldReduceMotion ? 0 : 0.11, ease: [0.22, 1, 0.36, 1] }}
                 style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}
               >
                 <div className="form-group">
@@ -1221,7 +1217,7 @@ export default function UniversalCompressorPage() {
                 initial={shouldReduceMotion ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-                transition={{ duration: shouldReduceMotion ? 0 : 0.18, ease: [0.23, 1, 0.32, 1] }}
+                transition={{ duration: shouldReduceMotion ? 0 : 0.11, ease: [0.22, 1, 0.36, 1] }}
                 style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}
               >
                 <div className="form-group">

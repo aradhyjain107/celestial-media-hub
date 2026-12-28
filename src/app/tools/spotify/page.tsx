@@ -548,12 +548,9 @@ export default function SpotifyConverter() {
                 {FORMATS.map(f => {
                   const isSelected = format === f;
                   return (
-                    <motion.button
+                    <button
                       key={f}
                       type="button"
-                      whileHover={shouldReduceMotion ? undefined : { scale: 1.02 }}
-                      whileTap={shouldReduceMotion ? undefined : { scale: 0.98 }}
-                      transition={{ duration: 0.12, ease: [0.23, 1, 0.32, 1] }}
                       onClick={() => setFormat(f)}
                       data-testid={`format-${f}`}
                       aria-pressed={isSelected}
@@ -578,11 +575,11 @@ export default function SpotifyConverter() {
                         justifyContent: 'center',
                         whiteSpace: 'nowrap',
                         overflow: 'hidden',
-                        transition: 'border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease'
+                        transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1)'
                       }}
                     >
                       {f.toUpperCase()}
-                    </motion.button>
+                    </button>
                   );
                 })}
               </div>
@@ -617,12 +614,9 @@ export default function SpotifyConverter() {
                   {QUALITIES.map(q => {
                     const isSelected = quality === q;
                     return (
-                      <motion.button
+                      <button
                         key={q}
                         type="button"
-                        whileHover={shouldReduceMotion ? undefined : { scale: 1.02 }}
-                        whileTap={shouldReduceMotion ? undefined : { scale: 0.98 }}
-                        transition={{ duration: 0.12, ease: [0.23, 1, 0.32, 1] }}
                         onClick={() => setQuality(q)}
                         data-testid={`quality-${q}`}
                         aria-pressed={isSelected}
@@ -646,11 +640,11 @@ export default function SpotifyConverter() {
                           justifyContent: 'center',
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
-                          transition: 'border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease'
+                          transition: 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1)'
                         }}
                       >
                         {q} KBPS
-                      </motion.button>
+                      </button>
                     );
                   })}
                 </div>
