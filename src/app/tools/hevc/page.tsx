@@ -19,6 +19,12 @@ import {
   type GDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
 import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/media/clientMediaEngine';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import {
+  acquireClientUploadTicket,
+  ClientAdmissionError,
+  validateClientCloudRestrictions,
+} from '../../../lib/system/clientAdmission';
 
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -153,7 +159,7 @@ export default function UniversalCompressorPage() {
   const [hardwareAccel, setHardwareAccel] = useState<boolean>(false);
   const userToggledHwRef = useRef(false);
 
-  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('hevc');
+  const { jobState, startJob, registerAbort, updateJob, clearJob, cancelJob } = useJob('hevc');
   const hardwareProfile = useHardwareProfile();
   const currentBatchLimit = getMediaBatchLimit(hardwareProfile, activeTab, false);
   const status = jobState?.status || 'idle';
@@ -608,6 +614,21 @@ export default function UniversalCompressorPage() {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
     }
+    const localVideoDur = files.reduce((max, f) => {
+      // eslint-disable-next-line security/detect-object-injection
+      const meta = clientMeta[getFileKey(f)];
+      return meta?.duration && meta.duration > max ? meta.duration : max;
+    }, 0);
+    const cloudLimitErr = validateClientCloudRestrictions({
+      files,
+      kind: workload === 'videoEncode' ? 'videoEncode' : workload,
+      durationSec: localVideoDur > 0 ? localVideoDur : undefined,
+      hardwareProfile,
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
     completedSignatureRef.current = paramsSignature;
 
     if (activeTab === 'PHOTO' && canOffloadImagesInBrowser(files, imageFormat)) {
@@ -648,7 +669,26 @@ export default function UniversalCompressorPage() {
     appendFilesAndGDriveToFormData(formData, files);
 
     const abortController = new AbortController();
+    registerAbort(abortController);
     try {
+      const totalLocalBytes = files.reduce((s, f) => s + (isGDriveVirtualFile(f) ? 0 : f.size), 0);
+      const ticketId = await acquireClientUploadTicket({
+        lane: activeTab === 'VIDEO' ? 'heavy' : 'fast',
+        payloadBytes: totalLocalBytes,
+        kind: activeTab === 'VIDEO' ? 'videoEncode' : undefined,
+        durationSec: localVideoDur > 0 ? localVideoDur : undefined,
+        hardwareProfile,
+        signal: abortController.signal,
+        onQueueUpdate: ({ position, estimatedWaitSec }) => {
+          updateJob({
+            status: 'processing',
+            progress: 0,
+            statusText: `QUEUED (#${position} IN LINE • ~${estimatedWaitSec}s WAIT) — 0 MB UPLOADED`,
+          });
+        },
+      });
+      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+
       updateJob({
         status: 'processing',
         progress: 0,
@@ -677,12 +717,14 @@ export default function UniversalCompressorPage() {
               'x-image-format': imageFormat,
               'x-max-dimension': maxDimension,
               'x-hardware-accel': String(hardwareAccel),
+              ...ticketHeaders,
             },
             body: files[0],
             signal: abortController.signal,
           })
         : await authenticatedFetch(`${apiBase}/api/compress`, {
             method: 'POST',
+            headers: ticketHeaders,
             body: formData,
             signal: abortController.signal,
           });
@@ -697,6 +739,10 @@ export default function UniversalCompressorPage() {
       startJob(res, abortController);
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
+      if (err instanceof ClientAdmissionError) {
+        updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
+        return;
+      }
       console.error('[HEVC COMPRESSOR] Network/Fetch Error:', err);
       updateJob({
         status: 'error',
@@ -957,6 +1003,10 @@ export default function UniversalCompressorPage() {
 
         {/* Right options sidebar — Resizable StitchMCP Celestial Obsidian Panel */}
         <ResizableOptionsPanel title="COMPRESSION PARAMETERS">
+          <CloudRestrictionBanner
+            tool="hevc"
+            offloadActive={activeTab === 'PHOTO' && files.length > 0 && canOffloadImagesInBrowser(files, imageFormat)}
+          />
           {/* StitchMCP Segmented Animated Tab Switcher */}
           <div className="form-group">
             <div className="form-header" style={{ marginBottom: '10px' }}>

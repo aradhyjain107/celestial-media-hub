@@ -13,6 +13,7 @@ import {
   acquireWorkloadSlot,
   assertCloudMediaCapability,
   readMemoryTelemetry,
+  redeemAdmissionTicket,
   WorkloadLimitError,
 } from '../../../lib/system/workloadGovernor';
 
@@ -79,6 +80,8 @@ export async function POST(req: NextRequest) {
 
   const masterJobId = randomUUID();
   registerJobOwner(masterJobId, session.userId);
+  const redeemedSlot = redeemAdmissionTicket(req, session.userId);
+  let slotTransferred = false;
   try {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== 'object') {
@@ -205,7 +208,17 @@ export async function POST(req: NextRequest) {
             heartbeatTimer.unref();
           }
 
-          releaseSlot = await acquireWorkloadSlot(req.signal);
+          releaseSlot = redeemedSlot ?? await acquireWorkloadSlot(
+            req.signal,
+            180_000,
+            'heavy',
+            0,
+            (q) => {
+              try {
+                controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'queued', queuePosition: q.position, estimatedWaitSec: q.estimatedWaitSec })}\n\n`));
+              } catch {}
+            }
+          );
 
           let lastError: unknown = null;
           let idx = -1;
@@ -352,10 +365,14 @@ export async function POST(req: NextRequest) {
         if (req.signal) {
           req.signal.removeEventListener('abort', onAbort);
         }
+        if (!slotTransferred) {
+          redeemedSlot?.();
+        }
         await handleAbort(reason);
       }
     });
 
+    slotTransferred = true;
     return new NextResponse(stream, {
       headers: {
         'Content-Type': 'text/event-stream',
@@ -370,6 +387,10 @@ export async function POST(req: NextRequest) {
     }
     const { error: msg, status } = sanitizeError(error, 'POST /api/youtube');
     return NextResponse.json({ error: msg }, { status });
+  } finally {
+    if (!slotTransferred) {
+      redeemedSlot?.();
+    }
   }
 }
 

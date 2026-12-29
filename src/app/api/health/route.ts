@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { problemJsonResponse } from '../../../lib/agent/problemDetails';
-import { getGovernorTelemetry, readMemoryTelemetry } from '../../../lib/system/workloadGovernor';
+import { getGovernorTelemetry, getPublicLoadAndRestrictions, readMemoryTelemetry } from '../../../lib/system/workloadGovernor';
 
 const TOOL_ROUTES = [
   '/tools/hevc',
@@ -55,6 +55,7 @@ export async function GET() {
     constrained: mem.constrained,
     memStatus,
     governor: getGovernorTelemetry(),
+    traffic: getPublicLoadAndRestrictions(),
     nodeVersion: process.version,
     nextVersion: '14.2.35',
     timestamp,

@@ -214,7 +214,7 @@ export function middleware(req: NextRequest) {
       headers: {
         'Access-Control-Allow-Origin': allowedOrigin,
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Admission-Ticket, X-File-Name',
         'Access-Control-Max-Age': '86400',
         'Vary': 'Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site',
       },
@@ -286,6 +286,64 @@ export function middleware(req: NextRequest) {
     });
     sessionRes.headers.set('Vary', 'Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site');
     return sessionRes;
+  }
+
+  // Dedicated waiting-room admission endpoint so 100+ concurrent queued users polling
+  // ticket heartbeats behind a shared NAT IP never exhaust standard API rate limits.
+  if (pathname === '/api/system/admission') {
+    const isPublicLoadRead = req.method === 'GET' && !req.nextUrl.searchParams.has('ticketId');
+    if (isPublicLoadRead) {
+      const pubAdmissionLimit = checkRateLimit(`${clientIp}:admission-public`, { limit: 120, windowMs: 60_000 });
+      if (!pubAdmissionLimit.allowed) {
+        return problemJsonResponse(
+          {
+            status: 429,
+            code: 'rate_limit_exceeded',
+            title: 'Too Many Requests',
+            error: 'Too Many Requests',
+            detail: `Admission telemetry rate limit exceeded. Please wait ${pubAdmissionLimit.retryAfter ?? 60} second(s).`,
+            resolution: 'Wait for Retry-After seconds before retrying.',
+            instance: pathname,
+          },
+          { 'Retry-After': String(pubAdmissionLimit.retryAfter ?? 60) }
+        );
+      }
+      return NextResponse.next({ request: { headers: requestHeaders } });
+    }
+
+    const admissionSession = verifyAuth(req);
+    if (!admissionSession) {
+      return problemJsonResponse({
+        status: 401,
+        code: 'unauthorized',
+        title: 'Unauthorized',
+        error: 'Unauthorized',
+        detail: 'Authentication required to access the pre-upload waiting room.',
+        resolution: 'Call GET /api/auth/session to obtain a Bearer JWT.',
+        instance: pathname,
+      });
+    }
+
+    const ipAdmissionCeiling = checkRateLimit(`${clientIp}:admission-ip-ceiling`, { limit: 1800, windowMs: 60_000 });
+    const userAdmissionLimit = checkRateLimit(`${clientIp}:${admissionSession.userId}:admission`, { limit: 180, windowMs: 60_000 });
+    const activeLimit = !ipAdmissionCeiling.allowed ? ipAdmissionCeiling : userAdmissionLimit;
+    if (!activeLimit.allowed) {
+      return problemJsonResponse(
+        {
+          status: 429,
+          code: 'rate_limit_exceeded',
+          title: 'Too Many Requests',
+          error: 'Too Many Requests',
+          detail: `Waiting room rate limit exceeded. Please wait ${activeLimit.retryAfter ?? 60} second(s).`,
+          resolution: 'Wait for Retry-After seconds before polling again.',
+          instance: pathname,
+        },
+        { 'Retry-After': String(activeLimit.retryAfter ?? 60) }
+      );
+    }
+
+    requestHeaders.set('x-user-id', admissionSession.userId);
+    return NextResponse.next({ request: { headers: requestHeaders } });
   }
 
   // ── Rate Limiting (R7) ──────────────────────────────────────────────────

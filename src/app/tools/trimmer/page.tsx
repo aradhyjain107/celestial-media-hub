@@ -21,7 +21,13 @@ import {
   type GDriveResolvedMeta,
   type GDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
-import { canOffloadWavTrimInBrowser, processWavTrimOrMergeInBrowser } from '../../../lib/media/clientMediaEngine';
+import { canOffloadWavTrimInBrowser, processWavTrimOrMergeInBrowser, tryPreSliceAudioForUpload } from '../../../lib/media/clientMediaEngine';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import {
+  acquireClientUploadTicket,
+  ClientAdmissionError,
+  validateClientCloudRestrictions,
+} from '../../../lib/system/clientAdmission';
 
 // Helper to read a File as ArrayBuffer
 const readFileAsArrayBuffer = (file: File): Promise<ArrayBuffer> => {
@@ -63,7 +69,7 @@ export default function AudioTrimmerPage() {
   const crossfadeId = useId();
   const shouldReduceMotion = Boolean(useReducedMotion());
   const sessionToken = useSessionToken();
-  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('trimmer');
+  const { jobState, startJob, registerAbort, updateJob, clearJob, cancelJob } = useJob('trimmer');
 
   const [mode, setMode] = useState<TrimmerMode>(() => jobState?.options?.mode ?? 'TRIM');
   const [selectedFormat, setSelectedFormat] = useState<string>(() => jobState?.options?.selectedFormat ?? 'mp3');
@@ -246,6 +252,14 @@ export default function AudioTrimmerPage() {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
     }
+    const cloudLimitErr = validateClientCloudRestrictions({
+      files,
+      kind: 'audio',
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
 
     if (canOffloadWavTrimInBrowser(files, selectedFormat)) {
       try {
@@ -271,30 +285,69 @@ export default function AudioTrimmerPage() {
       }
     }
 
+    let uploadFiles = files;
+    let effectiveStart = trimStart;
+    let effectiveEnd = trimEnd;
+    let effectiveFadeIn = fadeIn;
+    let effectiveFadeOut = fadeOut;
+
+    if (mode === 'TRIM' && files.length === 1 && selectedFormat.toLowerCase() !== 'wav') {
+      const preSliced = await tryPreSliceAudioForUpload(files[0], {
+        startTime: trimStart,
+        endTime: trimEnd,
+        fadeIn,
+        fadeOut,
+      });
+      if (preSliced) {
+        uploadFiles = [preSliced.file];
+        effectiveStart = 0;
+        effectiveEnd = preSliced.duration;
+        effectiveFadeIn = 0;
+        effectiveFadeOut = 0;
+      }
+    }
+
     const formData = new FormData();
     formData.append('mode', mode.toLowerCase());
     formData.append('outputFormat', selectedFormat.toLowerCase());
 
     if (mode === 'TRIM') {
-      formData.append('startTime', String(trimStart));
-      formData.append('endTime', String(trimEnd));
-      formData.append('fadeIn', String(fadeIn));
-      formData.append('fadeOut', String(fadeOut));
+      formData.append('startTime', String(effectiveStart));
+      formData.append('endTime', String(effectiveEnd));
+      formData.append('fadeIn', String(effectiveFadeIn));
+      formData.append('fadeOut', String(effectiveFadeOut));
     } else {
       formData.append('crossfade', String(crossfade));
     }
-    appendFilesAndGDriveToFormData(formData, files);
+    appendFilesAndGDriveToFormData(formData, uploadFiles);
 
     const abortController = new AbortController();
+    registerAbort(abortController);
     try {
+      const totalLocalBytes = uploadFiles.reduce((s, f) => s + (f.size || 0), 0);
+      const ticketId = await acquireClientUploadTicket({
+        lane: 'fast',
+        payloadBytes: totalLocalBytes,
+        signal: abortController.signal,
+        onQueueUpdate: ({ position, estimatedWaitSec }) => {
+          updateJob({
+            status: 'processing',
+            progress: 0,
+            statusText: `QUEUED (#${position} IN LINE • ~${estimatedWaitSec}s WAIT) — 0 MB UPLOADED`,
+          });
+        },
+      });
+      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+
       updateJob({
         status: 'processing',
         progress: 0,
-        statusText: files[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING AUDIO PROCESSOR...',
+        statusText: uploadFiles[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING AUDIO PROCESSOR...',
       });
 
       const res = await authenticatedFetch('/api/audio-trim', {
         method: 'POST',
+        headers: ticketHeaders,
         body: formData,
         signal: abortController.signal,
       });
@@ -309,6 +362,10 @@ export default function AudioTrimmerPage() {
       startJob(res, abortController);
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
+      if (err instanceof ClientAdmissionError) {
+        updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
+        return;
+      }
       updateJob({ status: 'error', statusText: `ERROR: ${err.message || 'Request failed'}` });
     }
   };
@@ -398,6 +455,11 @@ export default function AudioTrimmerPage() {
 
         {/* Right: Resizable options panel */}
         <ResizableOptionsPanel title="AUDIO TRIM PARAMETERS">
+          <CloudRestrictionBanner
+            tool="trimmer"
+            offloadActive={files.length > 0 && canOffloadWavTrimInBrowser(files, selectedFormat)}
+            preSliceEligible={mode === 'TRIM' && selectedFormat.toLowerCase() !== 'wav'}
+          />
 
             {/* Mode toggle */}
             <div className="form-group">

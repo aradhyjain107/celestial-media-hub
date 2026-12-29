@@ -9,6 +9,7 @@ import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import {
+  acquirePreBodyWorkloadSlot,
   acquireWorkloadSlot,
   assertRequestSizeAllowed,
   WorkloadLimitError,
@@ -32,8 +33,15 @@ export async function POST(req: NextRequest) {
 
   const masterJobId = randomUUID();
   registerJobOwner(masterJobId, session.userId);
+  let preReleaseSlot: (() => void) | null = null;
+  let slotTransferredToStream = false;
   try {
     assertRequestSizeAllowed(req);
+    preReleaseSlot = await acquirePreBodyWorkloadSlot({
+      req,
+      userId: session.userId,
+      lane: 'fast',
+    });
     const formData = await req.formData();
     const mode = formData.get('mode') as 'trim' | 'merge';
     const outputFormat = formData.get('outputFormat') as string || 'mp3';
@@ -155,7 +163,18 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
-          releaseSlot = await acquireWorkloadSlot(req.signal, 180_000, 'fast');
+          releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
+            req.signal,
+            180_000,
+            'fast',
+            0,
+            (q) => {
+              try {
+                controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'queued', queuePosition: q.position, estimatedWaitSec: q.estimatedWaitSec })}\n\n`));
+              } catch {}
+            }
+          );
+          preReleaseSlot = null;
           if (req.signal?.aborted || cleanedUp) return;
           const outputFileName = `output.${outputFormat}`;
           const outputPath = path.join(masterDir, outputFileName);
@@ -375,10 +394,13 @@ export async function POST(req: NextRequest) {
         if (req.signal) {
           req.signal.removeEventListener('abort', onAbort);
         }
+        preReleaseSlot?.();
+        preReleaseSlot = null;
         await handleAbort(reason);
       }
     });
 
+    slotTransferredToStream = true;
     return new NextResponse(stream, {
       headers: {
         'Content-Type': 'text/event-stream',
@@ -396,6 +418,11 @@ export async function POST(req: NextRequest) {
     }
     const { error: msg, status } = sanitizeError(error, 'POST /api/audio-trim');
     return NextResponse.json({ error: msg }, { status });
+  } finally {
+    if (!slotTransferredToStream) {
+      preReleaseSlot?.();
+      preReleaseSlot = null;
+    }
   }
 }
 

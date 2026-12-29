@@ -6,6 +6,12 @@ import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { ResizableOptionsPanel } from '../../components/ui/ResizableOptionsPanel';
 import { TooltipRight } from '../../components/ui/Tooltip';
 import { MasterHeader } from '../../components/ui/MasterHeader';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import {
+  acquireClientUploadTicket,
+  ClientAdmissionError,
+  validateClientCloudRestrictions,
+} from '../../../lib/system/clientAdmission';
 
 /* ── Format / Quality definitions ── */
 const FORMATS = ['mp3', 'm4a', 'wav', 'mp4'] as const;
@@ -56,7 +62,7 @@ function formatDurationLabel(val: unknown): string {
 }
 
 export default function YouTubeDownloader() {
-  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('youtube');
+  const { jobState, startJob, registerAbort, updateJob, clearJob, cancelJob } = useJob('youtube');
   const sessionToken = useSessionToken();
   const shouldReduceMotion = useReducedMotion();
   const urlInputId = useId();
@@ -356,8 +362,36 @@ export default function YouTubeDownloader() {
     const isMultiBatch = effectiveBatchUrls.length > 1;
     const platform = detectMediaPlatform(primaryUrl);
     const selectedIndices = !isMultiBatch && isPlaylist ? tracks.filter(t => t.selected).map(t => t.index) : undefined;
+    const batchCount = isPlaylist && !isMultiBatch && selectedIndices?.length ? selectedIndices.length : effectiveBatchUrls.length;
+    const cloudLimitErr = validateClientCloudRestrictions({
+      kind: 'youtube',
+      batchCount,
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
 
+    const abortController = new AbortController();
+    registerAbort(abortController);
     try {
+      const ticketId = await acquireClientUploadTicket({
+        lane: 'heavy',
+        kind: 'youtube',
+        batchCount,
+        format,
+        quality,
+        signal: abortController.signal,
+        onQueueUpdate: ({ position, estimatedWaitSec }) => {
+          updateJob({
+            status: 'processing',
+            progress: 0,
+            statusText: `QUEUED (#${position} IN LINE • ~${estimatedWaitSec}s WAIT)`,
+          });
+        },
+      });
+      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+
       updateJob({
         status: 'processing',
         progress: 0,
@@ -382,11 +416,11 @@ export default function YouTubeDownloader() {
         payload.urls = effectiveBatchUrls;
       }
 
-      const abortController = new AbortController();
       const res = await authenticatedFetch(`${apiBase}/api/youtube`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...ticketHeaders,
         },
         body: JSON.stringify(payload),
         signal: abortController.signal,
@@ -421,9 +455,14 @@ export default function YouTubeDownloader() {
         }, 60_000);
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      if (err instanceof ClientAdmissionError) {
+        updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
+        return;
+      }
       updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
     }
-  }, [effectiveBatchUrls, batchUrls.length, url, format, quality, isPlaylist, tracks, startJob, updateJob]);
+  }, [effectiveBatchUrls, batchUrls.length, url, format, quality, isPlaylist, tracks, startJob, registerAbort, updateJob]);
 
 
   const isPlaylistEmpty = effectiveBatchUrls.length === 1 && isPlaylist && tracks.length > 0 && tracks.filter(t => t.selected).length === 0;
@@ -901,6 +940,7 @@ export default function YouTubeDownloader() {
 
         {/* Right: Resizable options panel */}
         <ResizableOptionsPanel title="DOWNLOAD PARAMETERS">
+          <CloudRestrictionBanner tool="youtube" />
 
             {/* ── FORMAT ── */}
             <div className="form-group">

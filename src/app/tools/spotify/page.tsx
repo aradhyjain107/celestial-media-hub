@@ -6,6 +6,8 @@ import { StatusBadge, JobStatus } from '../../components/ui/StatusBadge';
 import { ResizableOptionsPanel } from '../../components/ui/ResizableOptionsPanel';
 import { TooltipTop, TooltipRight } from '../../components/ui/Tooltip';
 import { MasterHeader } from '../../components/ui/MasterHeader';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import { validateClientCloudRestrictions } from '../../../lib/system/clientAdmission';
 
 interface Track {
   id: string;
@@ -157,6 +159,15 @@ export default function SpotifyConverter() {
 
   const handleInitialize = async () => {
     if (selectedTrackIds.size === 0 || processing) return;
+
+    const cloudLimitErr = validateClientCloudRestrictions({
+      kind: 'spotify',
+      batchCount: selectedTrackIds.size,
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
     
     const selectedTracks = tracks
       .filter((t) => selectedTrackIds.has(t.id))
@@ -537,6 +548,7 @@ export default function SpotifyConverter() {
 
         {/* Right: Resizable options panel */}
         <ResizableOptionsPanel title="SPOTIFY PARAMETERS">
+          <CloudRestrictionBanner tool="spotify" />
 
             {/* FORMAT */}
             <div className="form-group">

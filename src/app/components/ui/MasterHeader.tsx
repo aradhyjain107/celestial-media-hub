@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { motion } from 'framer-motion';
+import { CloudTrafficStatus } from './CloudTrafficStatus';
 
 export interface MasterHeaderProps {
   toolName?: string;
@@ -46,7 +47,8 @@ export function MasterUtilityBar({
           hwAccelText
         )}
       </div>
-      <div className="right-actions">
+      <div className="right-actions" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+        <CloudTrafficStatus />
         <span className="tiny-label">{version}</span>
       </div>
     </div>

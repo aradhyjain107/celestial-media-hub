@@ -17,6 +17,12 @@ import {
   checkClientGDriveLimits,
   isGDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import {
+  acquireClientUploadTicket,
+  ClientAdmissionError,
+  validateClientCloudRestrictions,
+} from '../../../lib/system/clientAdmission';
 
 
 type MuteMode = 'remove' | 'silence';
@@ -42,7 +48,7 @@ function splitFilename(name: string): { stem: string; ext: string } {
 export default function VideoMuter() {
   const shouldReduceMotion = useReducedMotion();
   const sessionToken = useSessionToken();
-  const { jobState, startJob, updateJob, clearJob, cancelJob } = useJob('muter');
+  const { jobState, startJob, registerAbort, updateJob, clearJob, cancelJob } = useJob('muter');
   const hardwareProfile = useHardwareProfile();
   const videoRemuxLimit = getMediaBatchLimit(hardwareProfile, 'VIDEO', true);
   const [files, setFiles] = useState<File[]>(() => jobState?.files ?? []);
@@ -93,13 +99,39 @@ export default function VideoMuter() {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
     }
+    const cloudLimitErr = validateClientCloudRestrictions({
+      files,
+      kind: 'remux',
+      hardwareProfile,
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
 
     const formData = new FormData();
     formData.append('mode', mode);
     appendFilesAndGDriveToFormData(formData, files);
 
     const abortController = new AbortController();
+    registerAbort(abortController);
     try {
+      const totalLocalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
+      const ticketId = await acquireClientUploadTicket({
+        lane: 'fast',
+        payloadBytes: totalLocalBytes,
+        hardwareProfile,
+        signal: abortController.signal,
+        onQueueUpdate: ({ position, estimatedWaitSec }) => {
+          updateJob({
+            status: 'processing',
+            progress: 0,
+            statusText: `QUEUED (#${position} IN LINE • ~${estimatedWaitSec}s WAIT) — 0 MB UPLOADED`,
+          });
+        },
+      });
+      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+
       updateJob({
         status: 'processing',
         progress: 0,
@@ -108,6 +140,7 @@ export default function VideoMuter() {
 
       const res = await authenticatedFetch((process.env.NEXT_PUBLIC_API_BASE_URL ?? '') + '/api/mute', {
         method: 'POST',
+        headers: ticketHeaders,
         body: formData,
         signal: abortController.signal,
       });
@@ -122,6 +155,10 @@ export default function VideoMuter() {
       startJob(res, abortController);
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
+      if (err instanceof ClientAdmissionError) {
+        updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
+        return;
+      }
       updateJob({ status: 'error', statusText: `ERROR: ${err.message || 'Mute request failed'}` });
     }
   };
@@ -345,6 +382,7 @@ export default function VideoMuter() {
 
         {/* Right: resizable options panel */}
         <ResizableOptionsPanel title="PROCESSING PARAMETERS">
+          <CloudRestrictionBanner tool="muter" />
           {/* Mode selector */}
           <fieldset className="form-group" style={{ border: 'none', padding: 0, margin: 0 }}>
             <legend

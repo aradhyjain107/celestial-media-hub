@@ -21,6 +21,12 @@ import {
   isGDriveVirtualFile,
 } from '../../../lib/utils/gdriveClient';
 import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/media/clientMediaEngine';
+import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
+import {
+  acquireClientUploadTicket,
+  ClientAdmissionError,
+  validateClientCloudRestrictions,
+} from '../../../lib/system/clientAdmission';
 
 /* ── Format definitions ── */
 const VIDEO_FORMATS = ['mp4', 'mkv', 'mov', 'webm', 'gif'] as const;
@@ -140,7 +146,7 @@ export default function UniversalConverter() {
   const shouldReduceMotion = Boolean(useReducedMotion());
   const sessionToken = useSessionToken();
   /* ── State ── */
-  const { jobState, startJob, clearJob, updateJob, cancelJob } = useJob('converter');
+  const { jobState, startJob, registerAbort, clearJob, updateJob, cancelJob } = useJob('converter');
 
   const [files, setFiles] = useState<File[]>(() => jobState?.files ?? []);
   const [queueItems, setQueueItems] = useState<QueueItem[]>(() => jobState?.queueItems ?? []);
@@ -333,6 +339,15 @@ export default function UniversalConverter() {
       updateJob({ status: 'error', statusText: `ERROR: ${limitErr}` });
       return;
     }
+    const cloudLimitErr = validateClientCloudRestrictions({
+      files,
+      kind: isGif ? 'gif' : workload === 'videoEncode' ? 'videoEncode' : workload === 'videoRemux' ? 'remux' : workload,
+      hardwareProfile,
+    });
+    if (cloudLimitErr) {
+      updateJob({ status: 'error', statusText: `ERROR: ${cloudLimitErr}` });
+      return;
+    }
 
     if (isImageFormat && !isGif && canOffloadImagesInBrowser(files, outputFormat)) {
       try {
@@ -388,7 +403,25 @@ export default function UniversalConverter() {
     }
 
     const abortController = new AbortController();
+    registerAbort(abortController);
     try {
+      const totalLocalBytes = files.reduce((s, f) => s + (isGDriveVirtualFile(f) ? 0 : f.size), 0);
+      const ticketId = await acquireClientUploadTicket({
+        lane: preset === 'remux' || isAudioFormat || isImageFormat ? 'fast' : 'heavy',
+        payloadBytes: totalLocalBytes,
+        kind: isGif ? 'gif' : workload === 'videoEncode' ? 'videoEncode' : undefined,
+        hardwareProfile,
+        signal: abortController.signal,
+        onQueueUpdate: ({ position, estimatedWaitSec }) => {
+          updateJob({
+            status: 'processing',
+            progress: 0,
+            statusText: `QUEUED (#${position} IN LINE • ~${estimatedWaitSec}s WAIT) — 0 MB UPLOADED`,
+          });
+        },
+      });
+      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+
       updateJob({
         status: 'processing',
         progress: 0,
@@ -413,6 +446,7 @@ export default function UniversalConverter() {
             'x-strip-audio': String(stripAudio),
             'x-strip-metadata': String(stripMetadata),
             ...(isGif ? { 'x-gif-fps': String(gifFps), 'x-gif-palette': String(gifPalette) } : {}),
+            ...ticketHeaders,
           },
           body: files[0],
           signal: abortController.signal,
@@ -420,6 +454,7 @@ export default function UniversalConverter() {
       } else {
         res = await authenticatedFetch(`${apiBase}/api/convert`, {
           method: 'POST',
+          headers: ticketHeaders,
           body: formData,
           signal: abortController.signal,
         });
@@ -455,6 +490,10 @@ export default function UniversalConverter() {
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
+      if (err instanceof ClientAdmissionError) {
+        updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
+        return;
+      }
       console.error('Conversion failed:', err);
       updateJob({
         status: 'error',
@@ -464,7 +503,7 @@ export default function UniversalConverter() {
   }, [
     files, processing, outputFormat, preset, speed, resolution, stripAudio, stripMetadata,
     isAudioFormat, isImageFormat, isGif, gifFps, gifPalette, isAudioToVideoMode, attachedVideo, videoStartTime, videoEndTime,
-    audioSyncMode, visualizerStyle, visualizerColor, visualizerBg, videoLoop, useVisualizer, startJob, updateJob
+    audioSyncMode, visualizerStyle, visualizerColor, visualizerBg, videoLoop, useVisualizer, startJob, registerAbort, updateJob, hardwareProfile
   ]);
 
   /* ── Render ── */
@@ -774,6 +813,10 @@ export default function UniversalConverter() {
 
         {/* Right: Resizable options panel */}
         <ResizableOptionsPanel title="CONVERSION PARAMETERS">
+          <CloudRestrictionBanner
+            tool="converter"
+            offloadActive={isImageFormat && !isGif && files.length > 0 && canOffloadImagesInBrowser(files, outputFormat)}
+          />
 
             {/* ── 0. TARGET MEDIA TYPE TAB SWITCHER ── */}
             <div className="form-group">

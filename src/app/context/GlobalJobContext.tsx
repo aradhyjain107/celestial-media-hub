@@ -42,6 +42,7 @@ export interface JobState {
 
 interface GlobalJobContextValue {
   startJob: (toolId: string, source: Response | EventSource, abortController?: AbortController) => void;
+  registerAbort: (toolId: string, abortController: AbortController, onCancel?: () => void) => void;
   updateJob: (toolId: string, patch: Partial<JobState>) => void;
   clearJob: (toolId: string) => void;
   cancelJob: (toolId: string) => void;
@@ -179,7 +180,14 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
         patch.statusText = `[${label}] PROCESSING...`;
       }
 
-      if (parsed.stage === 'postprocess') {
+      if (parsed.stage === 'queued') {
+        const pos = typeof parsed.queuePosition === 'number' && parsed.queuePosition > 0 ? parsed.queuePosition : 1;
+        const eta = typeof parsed.estimatedWaitSec === 'number' && parsed.estimatedWaitSec > 0
+          ? ` • ~${Math.round(parsed.estimatedWaitSec)}s WAIT`
+          : '';
+        patch.status = 'processing';
+        patch.statusText = `QUEUED (#${pos} IN LINE${eta})...`;
+      } else if (parsed.stage === 'postprocess') {
         patch.progress = typeof parsed.progress === 'number' ? parsed.progress : 99;
         patch.statusText = 'FINALIZING & MUXING MEDIA...';
       } else if (typeof parsed.progress === 'number') {
@@ -369,6 +377,15 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const registerAbort = useCallback((toolId: string, abortController: AbortController, onCancel?: () => void) => {
+    _activeAbortHandles.set(toolId, {
+      cancel: () => {
+        try { onCancel?.(); } catch {}
+        try { abortController.abort(); } catch {}
+      },
+    });
+  }, []);
+
   const updateJob = useCallback((toolId: string, patch: Partial<JobState>) => {
     setJobState(toolId, patch);
   }, []);
@@ -455,7 +472,7 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <GlobalJobContext.Provider value={{ startJob, updateJob, clearJob, cancelJob, subscribe, getSnapshot, hardwareProfile }}>
+    <GlobalJobContext.Provider value={{ startJob, registerAbort, updateJob, clearJob, cancelJob, subscribe, getSnapshot, hardwareProfile }}>
       {children}
     </GlobalJobContext.Provider>
   );
@@ -485,6 +502,10 @@ export function useJob(toolId: string) {
     if (ctx) ctx.startJob(toolId, source, abortController);
   }, [ctx, toolId]);
 
+  const registerAbort = useCallback((abortController: AbortController, onCancel?: () => void) => {
+    if (ctx) ctx.registerAbort(toolId, abortController, onCancel);
+  }, [ctx, toolId]);
+
   const updateJob = useCallback((patch: Partial<JobState>) => {
     if (ctx) ctx.updateJob(toolId, patch);
   }, [ctx, toolId]);
@@ -500,6 +521,7 @@ export function useJob(toolId: string) {
   return {
     jobState,
     startJob,
+    registerAbort,
     updateJob,
     clearJob,
     cancelJob,

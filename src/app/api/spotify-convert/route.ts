@@ -361,7 +361,17 @@ function createSpotifySSEStream(
         if (typeof heartbeatTimer.unref === 'function') {
           heartbeatTimer.unref();
         }
-        releaseSlot = await acquireWorkloadSlot(signal);
+        releaseSlot = await acquireWorkloadSlot(
+          signal,
+          180_000,
+          'heavy',
+          0,
+          (q) => {
+            try {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ stage: 'queued', queuePosition: q.position, estimatedWaitSec: q.estimatedWaitSec })}\n\n`));
+            } catch {}
+          }
+        );
 
         for (let i = 0; i < tracks.length; i++) {
           if (isCancelled || signal?.aborted || cleanedUp) break;

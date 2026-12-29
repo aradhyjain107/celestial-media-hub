@@ -3,7 +3,7 @@ import { verifyAuth } from '@/lib/security/auth';
 import { problemJsonResponse } from '@/lib/agent/problemDetails';
 import { stageStreamMediaUpload } from '@/lib/agent/mediaExecutor';
 import { AgentInputError } from '@/lib/media/remoteMedia';
-import { assertRequestSizeAllowed, WorkloadLimitError } from '@/lib/system/workloadGovernor';
+import { acquirePreBodyWorkloadSlot, assertRequestSizeAllowed, WorkloadLimitError } from '@/lib/system/workloadGovernor';
 import { sanitizeError } from '@/lib/security/errors';
 
 export const dynamic = 'force-dynamic';
@@ -22,8 +22,14 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  let releaseSlot: (() => void) | null = null;
   try {
     assertRequestSizeAllowed(req);
+    releaseSlot = await acquirePreBodyWorkloadSlot({
+      req,
+      userId: session.userId,
+      lane: 'fast',
+    });
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
 
     if (contentType.includes('multipart/form-data')) {
@@ -108,6 +114,8 @@ export async function POST(req: NextRequest) {
       resolution: 'Verify the file is valid and try again.',
       instance: '/api/v1/media/upload',
     });
+  } finally {
+    releaseSlot?.();
   }
 }
 

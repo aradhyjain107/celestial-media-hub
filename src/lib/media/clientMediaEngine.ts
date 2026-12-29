@@ -376,3 +376,81 @@ export async function processWavTrimOrMergeInBrowser(
     await audioCtx.close().catch(() => {});
   }
 }
+
+/**
+ * Slices and fades a trimmed window from a large local audio file inside the browser
+ * before uploading for server-side MP3/AAC/FLAC/OGG encoding. Returns null if the
+ * slice would not strictly reduce upload bytes by at least 25%.
+ */
+export async function tryPreSliceAudioForUpload(
+  file: File,
+  opts: {
+    startTime: number;
+    endTime: number;
+    fadeIn?: number;
+    fadeOut?: number;
+  }
+): Promise<{ file: File; duration: number; savedBytes: number } | null> {
+  if (!isBrowserMediaOffloadAvailable() || isGDriveVirtualFile(file)) return null;
+  if (typeof AudioContext === 'undefined' || typeof OfflineAudioContext === 'undefined') return null;
+
+  const MIN_FILE_BYTES = 8 * 1024 * 1024;
+  const MAX_FILE_BYTES = 60 * 1024 * 1024;
+  if (file.size < MIN_FILE_BYTES || file.size > MAX_FILE_BYTES) return null;
+
+  const clipDur = opts.endTime - opts.startTime;
+  if (!Number.isFinite(clipDur) || clipDur <= 0.2 || clipDur > 180) return null;
+
+  const audioCtx = new AudioContext();
+  try {
+    const rawBuf = await file.arrayBuffer();
+    const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
+    const start = Math.max(0, Math.min(decoded.duration - 0.1, opts.startTime));
+    const end = Math.max(start + 0.1, Math.min(decoded.duration, opts.endTime));
+    const actualDur = end - start;
+    if (actualDur >= decoded.duration * 0.85) return null;
+
+    const sampleRate = Math.min(decoded.sampleRate, 44100);
+    const channels = Math.min(2, Math.max(1, decoded.numberOfChannels));
+    const frameCount = Math.max(1, Math.round(actualDur * sampleRate));
+
+    const offline = new OfflineAudioContext(channels, frameCount, sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    const gain = offline.createGain();
+    gain.gain.setValueAtTime(1, 0);
+
+    const fadeIn = Math.max(0, Math.min(actualDur / 2, opts.fadeIn ?? 0));
+    const fadeOut = Math.max(0, Math.min(actualDur / 2, opts.fadeOut ?? 0));
+    if (fadeIn > 0) {
+      gain.gain.setValueAtTime(0, 0);
+      gain.gain.linearRampToValueAtTime(1, fadeIn);
+    }
+    if (fadeOut > 0) {
+      gain.gain.setValueAtTime(1, Math.max(0, actualDur - fadeOut));
+      gain.gain.linearRampToValueAtTime(0, actualDur);
+    }
+
+    source.connect(gain);
+    gain.connect(offline.destination);
+    source.start(0, start, actualDur);
+
+    const rendered = await offline.startRendering();
+    const wavBlob = encodeAudioBufferToWavBlob(rendered);
+    if (wavBlob.size >= file.size * 0.75) return null;
+
+    const slicedFile = new File([wavBlob], `presliced_${getFileStem(file.name)}.wav`, {
+      type: 'audio/wav',
+      lastModified: Date.now(),
+    });
+    return {
+      file: slicedFile,
+      duration: actualDur,
+      savedBytes: file.size - wavBlob.size,
+    };
+  } catch {
+    return null;
+  } finally {
+    await audioCtx.close().catch(() => {});
+  }
+}

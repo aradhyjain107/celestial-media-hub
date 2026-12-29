@@ -19,6 +19,7 @@ import { isPdfFile, convertPdfToImage } from '../../../lib/media/pdfRasterizer';
 import { createZipArchive } from '../../../lib/utils/archive';
 import { getServerHardwareProfile, isConstrainedContainer } from '../../../lib/system/serverHardwareProfiler';
 import {
+  acquirePreBodyWorkloadSlot,
   acquireWorkloadSlot,
   assertCloudMediaCapability,
   assertRequestSizeAllowed,
@@ -562,10 +563,18 @@ export async function POST(req: NextRequest) {
 
   const jobId = randomUUID();
   registerJobOwner(jobId, session.userId);
+  let preReleaseSlot: (() => void) | null = null;
+  let slotTransferredToStream = false;
   try {
     assertRequestSizeAllowed(req);
     const contentType = req.headers.get('content-type') || '';
     const hasStreamHeader = !!req.headers.get('x-file-name') || contentType.includes('application/octet-stream');
+    const requestedPreset = req.headers.get('x-preset') || req.nextUrl?.searchParams?.get('preset') || 'auto';
+    preReleaseSlot = await acquirePreBodyWorkloadSlot({
+      req,
+      userId: session.userId,
+      lane: requestedPreset === 'remux' ? 'fast' : 'heavy',
+    });
 
     if (hasStreamHeader) {
       const filename = decodeURIComponent(req.headers.get('x-file-name') || 'video.mp4');
@@ -637,7 +646,18 @@ export async function POST(req: NextRequest) {
           const enc = new TextEncoder();
           let releaseSlot: (() => void) | null = null;
           try {
-            releaseSlot = await acquireWorkloadSlot(req.signal);
+            releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
+              req.signal,
+              180_000,
+              preset === 'remux' ? 'fast' : 'heavy',
+              0,
+              (q) => {
+                try {
+                  controller.enqueue(enc.encode(`data: ${JSON.stringify({ stage: 'queued', queuePosition: q.position, estimatedWaitSec: q.estimatedWaitSec })}\n\n`));
+                } catch {}
+              }
+            );
+            preReleaseSlot = null;
             if (req.signal?.aborted || cleanedUp) return;
             const inputPath = await writeInputFile(jobId, filename, req.body!);
             if (req.signal?.aborted || cleanedUp) return;
@@ -728,10 +748,13 @@ export async function POST(req: NextRequest) {
           if (req.signal) {
             req.signal.removeEventListener('abort', onAbort);
           }
+          preReleaseSlot?.();
+          preReleaseSlot = null;
           await handleAbort(reason);
         }
       });
 
+      slotTransferredToStream = true;
       return new NextResponse(stream, {
         headers: {
           'Content-Type': 'text/event-stream',
@@ -879,7 +902,18 @@ export async function POST(req: NextRequest) {
         const enc = new TextEncoder();
         let releaseSlot: (() => void) | null = null;
         try {
-          releaseSlot = await acquireWorkloadSlot(req.signal);
+          releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
+            req.signal,
+            180_000,
+            preset === 'remux' ? 'fast' : 'heavy',
+            0,
+            (q) => {
+              try {
+                controller.enqueue(enc.encode(`data: ${JSON.stringify({ stage: 'queued', queuePosition: q.position, estimatedWaitSec: q.estimatedWaitSec })}\n\n`));
+              } catch {}
+            }
+          );
+          preReleaseSlot = null;
           if (!isMultiFile) {
             const remoteEntry = filesToProcess.length === 0 ? resolvedRemoteEntries[0] : null;
             const rawFile = filesToProcess[0];
@@ -1318,10 +1352,13 @@ export async function POST(req: NextRequest) {
         if (req.signal) {
           req.signal.removeEventListener('abort', onAbort);
         }
+        preReleaseSlot?.();
+        preReleaseSlot = null;
         await handleAbort(reason);
       }
     });
 
+    slotTransferredToStream = true;
     return new NextResponse(stream, {
       headers: {
         'Content-Type':  'text/event-stream',
@@ -1340,6 +1377,11 @@ export async function POST(req: NextRequest) {
     }
     const { error: msg, status } = sanitizeError(error, 'POST /api/convert');
     return NextResponse.json({ error: msg }, { status });
+  } finally {
+    if (!slotTransferredToStream) {
+      preReleaseSlot?.();
+      preReleaseSlot = null;
+    }
   }
 }
 
