@@ -57,6 +57,7 @@ logs/
 *.log
 .tmp/
 /tmp/
+.celestial-tmp/
 public/status.html
 test-results/
 playwright-report/

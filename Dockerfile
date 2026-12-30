@@ -38,8 +38,8 @@ COPY . .
 RUN JWT_SECRET="build-time-only-jwt-secret-min-32-chars-ok" npm run build \
   && npm prune --omit=dev
 
-# Ensure writable temp and JS/extractor cache dirs for UID 1000 (`node`)
-RUN mkdir -p /tmp/celestial /tmp/.cache /tmp/.deno \
+# Ensure writable SSD-backed scratch storage and JS/extractor cache dirs for UID 1000 (`node`)
+RUN mkdir -p /app/.celestial-tmp /app/.celestial-tmp/.cache /app/.celestial-tmp/.deno /tmp/celestial /tmp/.cache /tmp/.deno \
   && chmod +x /app/scripts/docker-entrypoint.sh \
   && chown -R node:node /app /tmp/celestial /tmp/.cache /tmp/.deno
 
@@ -51,9 +51,9 @@ ENV NODE_ENV=production \
     FFMPEG_PATH=/usr/bin/ffmpeg \
     FFPROBE_PATH=/usr/bin/ffprobe \
     YTDLP_PATH=/usr/local/bin/yt-dlp \
-    TEMP_DIR=/tmp/celestial \
-    XDG_CACHE_HOME=/tmp/.cache \
-    DENO_DIR=/tmp/.deno
+    TEMP_DIR=/app/.celestial-tmp \
+    XDG_CACHE_HOME=/app/.celestial-tmp/.cache \
+    DENO_DIR=/app/.celestial-tmp/.deno
 
 EXPOSE 7860
 

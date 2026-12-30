@@ -79,7 +79,7 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
         '-c:v', 'libx265',
         '-crf', String(videoCrf),
         '-preset', safePreset,
-        '-x265-params', 'pools=1:frame-threads=1:rc-lookahead=8:bframes=2:ctu=32:merange=25',
+        '-x265-params', 'pools=1:frame-threads=1:wpp=0:rc-lookahead=2:bframes=0:ref=1:no-sao=1:ctu=16:max-merge=1:merange=16',
         '-pix_fmt', 'yuv420p',
       ];
     }
@@ -89,7 +89,7 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
       '-c:v', 'libx264',
       '-crf', String(videoCrf),
       '-preset', safePreset,
-      '-x264-params', 'threads=1:rc-lookahead=10:sync-lookahead=0',
+      '-x264-params', 'threads=1:rc-lookahead=4:ref=1:bframes=0:sync-lookahead=0',
       '-pix_fmt', 'yuv420p',
     ];
   }

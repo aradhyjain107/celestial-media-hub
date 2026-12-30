@@ -262,6 +262,9 @@ export async function writeInputFile(
           }
           throw streamErr;
         } finally {
+          if (process.platform === 'linux' && !process.env.VITEST) {
+            await handle.datasync().catch(() => {});
+          }
           await handle.close().catch(() => {});
         }
         return filePath;
@@ -304,6 +307,9 @@ export async function writeInputFile(
       try { await fs.promises.unlink(filePath); } catch {}
       throw err;
     } finally {
+      if (process.platform === 'linux' && !process.env.VITEST) {
+        await handle.datasync().catch(() => {});
+      }
       await handle.close().catch(() => {});
     }
     return filePath;

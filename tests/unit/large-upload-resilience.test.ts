@@ -7,6 +7,11 @@ import { buildFfmpegInputArgs as buildFfmpegInputArgsCore } from '../../src/lib/
 import { buildSoftwareVideoCompressArgs } from '../../src/lib/media/videoCompressArgs';
 import { extractUploadErrorMessage } from '../../src/lib/system/clientAdmission';
 import { __resetStoreForTesting } from '../../src/lib/security/ratelimit';
+import { resolveSafeSseMessage } from '../../src/lib/security/errors';
+import { executeFfmpeg } from '../../src/lib/media/ffmpeg';
+import cp from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { vi } from 'vitest';
 
 function matcherMatches(pathname: string): boolean {
   const pattern = middlewareConfig.matcher[0];
@@ -19,6 +24,9 @@ function matcherMatches(pathname: string): boolean {
 describe('Large Upload Resilience & Constrained Memory Guards', () => {
   afterEach(() => {
     delete (globalThis as Record<string, unknown>).__FORCE_ROUTE_SECURITY_IN_TEST;
+    delete (globalThis as Record<string, unknown>).__FORCE_FFMPEG_MEM_GUARD_IN_TEST;
+    delete (globalThis as Record<string, unknown>).__MOCK_MEMORY_TELEMETRY_FOR_TEST;
+    vi.restoreAllMocks();
     __resetStoreForTesting();
   });
 
@@ -128,6 +136,46 @@ describe('Large Upload Resilience & Constrained Memory Guards', () => {
       hasEncoder: async () => false,
     });
     expect(h264Args).toContain('veryfast');
+    expect(hevcArgs).toContain('pools=1:frame-threads=1:wpp=0:rc-lookahead=2:bframes=0:ref=1:no-sao=1:ctu=16:max-merge=1:merange=16');
+    expect(h264Args).toContain('threads=1:rc-lookahead=4:ref=1:bframes=0:sync-lookahead=0');
+  });
+
+  test('executeFfmpeg pre-OOM circuit breaker kills child process at 90% RAM and emits safe SSE guidance', async () => {
+    (globalThis as Record<string, unknown>).__FORCE_FFMPEG_MEM_GUARD_IN_TEST = true;
+    (globalThis as Record<string, unknown>).__MOCK_MEMORY_TELEMETRY_FOR_TEST = {
+      constrained: true,
+      limitBytes: 512 * 1024 * 1024,
+      usedBytes: Math.round(512 * 1024 * 1024 * 0.92),
+      usageRatio: 0.92,
+      rssMB: 120,
+      limitMB: 512,
+    };
+
+    const fakeProc = Object.assign(new EventEmitter(), {
+      pid: 99999,
+      stdin: new EventEmitter(),
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill: vi.fn(() => {
+        setTimeout(() => fakeProc.emit('close', null), 5);
+        return true;
+      }),
+    });
+    vi.spyOn(cp, 'spawn').mockReturnValue(fakeProc as unknown as cp.ChildProcess);
+
+    const stream = executeFfmpeg('/tmp/in.mp4', ['-i', '/tmp/in.mp4', '-y', '/tmp/out.mp4'], 10);
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let collected = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      collected += decoder.decode(value);
+    }
+
+    expect(fakeProc.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(collected).toContain('[SAFE:ENCODE_MEMORY_GUARD]');
+    expect(resolveSafeSseMessage(collected)).toMatch(/H\.264|720p/i);
   });
 
   test('extractUploadErrorMessage formats RFC 9457 problem+json and HTML 502/413 proxy errors cleanly', async () => {

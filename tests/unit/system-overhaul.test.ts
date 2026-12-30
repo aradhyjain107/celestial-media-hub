@@ -218,7 +218,7 @@ describe('System Overhaul Regression Suite', () => {
       expect(args).toContain('1');
       expect(args).toContain('libx265');
       expect(args).toContain('superfast');
-      expect(args).toContain('pools=1:frame-threads=1:rc-lookahead=8:bframes=2:ctu=32:merange=25');
+      expect(args).toContain('pools=1:frame-threads=1:wpp=0:rc-lookahead=2:bframes=0:ref=1:no-sao=1:ctu=16:max-merge=1:merange=16');
     });
   });
 

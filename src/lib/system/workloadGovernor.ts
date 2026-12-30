@@ -75,7 +75,12 @@ let cachedCgroupStatic: {
 } | null = null;
 let cachedCgCur: { value: number | null; expiresAt: number } = { value: null, expiresAt: 0 };
 
-export function readMemoryTelemetry(): MemoryTelemetry {
+export function readMemoryTelemetry(forceFresh: boolean = false): MemoryTelemetry {
+  const mockTelemetry = (globalThis as Record<string, unknown>).__MOCK_MEMORY_TELEMETRY_FOR_TEST as MemoryTelemetry | undefined;
+  if (mockTelemetry && typeof mockTelemetry === 'object') {
+    return mockTelemetry;
+  }
+
   const hostMem = os.totalmem();
   const hostCores = Math.max(1, (os.cpus() || []).length);
   const rssBytes = process.memoryUsage().rss;
@@ -101,7 +106,7 @@ export function readMemoryTelemetry(): MemoryTelemetry {
     cgroupLowCpu = cachedCgroupStatic.cgroupLowCpu;
 
     const now = Date.now();
-    if (now >= cachedCgCur.expiresAt) {
+    if (forceFresh || now >= cachedCgCur.expiresAt) {
       const cgCurRaw =
         safeReadFile('/sys/fs/cgroup/memory.current') ??
         safeReadFile('/sys/fs/cgroup/memory/memory.usage_in_bytes');

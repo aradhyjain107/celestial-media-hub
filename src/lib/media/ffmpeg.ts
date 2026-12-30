@@ -2,6 +2,7 @@ import cp, { type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { env } from '../system/env';
+import { readMemoryTelemetry } from '../system/workloadGovernor';
 
 export interface MediaStreamInfo {
   hasVideo: boolean;
@@ -794,13 +795,23 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
   let ffmpegProc: ChildProcess | null = null;
   let hasExited = false;
   let isCancelled = false;
+  let abortedByMemGuard = false;
   let killTimer: NodeJS.Timeout | null = null;
+  let memWatchTimer: NodeJS.Timeout | null = null;
   let exitPromiseResolve: (() => void) | null = null;
   const exitPromise = new Promise<void>((resolve) => {
     exitPromiseResolve = resolve;
   });
 
+  const stopMemWatch = () => {
+    if (memWatchTimer) {
+      clearInterval(memWatchTimer);
+      memWatchTimer = null;
+    }
+  };
+
   const markExited = () => {
+    stopMemWatch();
     if (!hasExited) {
       hasExited = true;
       if (killTimer) {
@@ -867,8 +878,39 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
           return;
         }
 
+        // Reclaim V8 upload buffers immediately before spawning FFmpeg in constrained containers
+        if (!process.env.VITEST && getOptimalFfmpegThreads() === '1') {
+          const gcFn = (globalThis as { gc?: () => void }).gc;
+          if (typeof gcFn === 'function') {
+            try { gcFn(); } catch {}
+          }
+        }
+
         const ffmpeg = cp.spawn(env.FFMPEG_PATH, ffmpegArgs);
         ffmpegProc = ffmpeg;
+
+        // Pre-OOM circuit breaker: stop only the ffmpeg subprocess at 90% cgroup RAM so
+        // the Node.js web service never gets OOM-killed (Exit 137) by Render.
+        const enableMemGuard =
+          (!process.env.VITEST && readMemoryTelemetry().constrained) ||
+          Boolean((globalThis as Record<string, unknown>).__FORCE_FFMPEG_MEM_GUARD_IN_TEST);
+        if (enableMemGuard) {
+          memWatchTimer = setInterval(() => {
+            if (hasExited || isCancelled || abortedByMemGuard) {
+              stopMemWatch();
+              return;
+            }
+            const mem = readMemoryTelemetry(true);
+            if (mem.constrained && mem.usageRatio >= 0.9) {
+              abortedByMemGuard = true;
+              stopMemWatch();
+              try { ffmpeg.kill('SIGKILL'); } catch {}
+            }
+          }, 400);
+          if (typeof memWatchTimer.unref === 'function') {
+            memWatchTimer.unref();
+          }
+        }
 
         ffmpeg.on('error', (err) => {
           markExited();
@@ -949,6 +991,10 @@ export function executeFfmpeg(inputPath: string, args: string[], customDuration?
             if (progressBuffer) {
               emitProgressFromText(progressBuffer);
               progressBuffer = '';
+            }
+            if (abortedByMemGuard) {
+              reject(new Error('[SAFE:ENCODE_MEMORY_GUARD] Stopped FFmpeg subprocess before container OOM limit'));
+              return;
             }
             if (code !== 0) {
               console.error('executeFfmpeg failed code:', code, 'stderr:', stderrLog);

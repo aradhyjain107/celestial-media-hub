@@ -136,6 +136,10 @@ const KNOWN_SAFE_SSE_MESSAGES: ReadonlyMap<string, string> = new Map([
     'Cloud container exceeded its 512 MB memory limit while solving the stream. Run Celestial Media Hub locally via Desktop App for unrestricted downloads.',
   ],
   [
+    'ENCODE_MEMORY_GUARD',
+    'Encoding stopped safely at 90% of the 512 MB cloud memory limit so the server stays online. Switch Codec to H.264 or Resolution to 720p, or run Celestial Media Hub locally.',
+  ],
+  [
     'YOUTUBE_EXTRACTOR_FAILED',
     'YouTube blocked or rejected extraction from this shared cloud IP. Run Celestial Media Hub locally via Desktop App (or try another link).',
   ],
