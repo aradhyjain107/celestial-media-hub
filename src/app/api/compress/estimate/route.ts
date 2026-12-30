@@ -9,6 +9,7 @@ import {
   WorkloadLimitError,
 } from '../../../../lib/system/workloadGovernor';
 import { verifyAuth } from '../../../../lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '../../../../lib/security/uploadRouteSecurity';
 import { sanitizeError } from '../../../../lib/security/errors';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -16,6 +17,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp', '.tiff', '.heic', '.heif']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.alac']);
@@ -57,6 +59,13 @@ async function runStreamToCompletion(stream: ReadableStream<Uint8Array>): Promis
 }
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/compress/estimate');
+  if (secBlock) return secBlock;
+
+  if (!process.env.VITEST && isConstrainedContainer()) {
+    return NextResponse.json({ estimates: {}, skippedConstrained: true });
+  }
+
   const session = verifyAuth(req);
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

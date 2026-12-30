@@ -19,6 +19,7 @@ import React, {
 } from 'react';
 import { HardwareProfile, getClientHardwareProfile, fetchNativeHardwareProfile } from '../../lib/system/hardwareProfiler';
 import { ensureSessionToken, appendAuthToken, getAuthTokenSync } from '../../lib/security/clientAuth';
+import { refreshCloudTrafficTelemetry } from '../../lib/system/clientAdmission';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -187,6 +188,10 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
           : '';
         patch.status = 'processing';
         patch.statusText = `QUEUED (#${pos} IN LINE${eta})...`;
+      } else if (parsed.stage === 'uploading') {
+        patch.status = 'processing';
+        patch.progress = typeof parsed.progress === 'number' ? parsed.progress : 1;
+        patch.statusText = 'STREAMING MEDIA TO CLOUD ENGINE...';
       } else if (parsed.stage === 'postprocess') {
         patch.progress = typeof parsed.progress === 'number' ? parsed.progress : 99;
         patch.statusText = 'FINALIZING & MUXING MEDIA...';
@@ -230,6 +235,9 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(parsed.files)) {
           patch.generatedFiles = parsed.files;
         }
+        if (typeof process === 'undefined' || process.env?.NODE_ENV !== 'test') {
+          void refreshCloudTrafficTelemetry();
+        }
 
         const downloadTargetUrl = appendAuthToken(parsed.downloadUrl, getAuthTokenSync());
         
@@ -267,6 +275,9 @@ export function GlobalJobProvider({ children }: { children: React.ReactNode }) {
       if ((parsed.error || parsed.status === 'error') && !parsed.trackId) {
         patch.status = 'error';
         patch.statusText = `ERROR: ${parsed.error ?? 'FAILED'}`;
+        if (typeof process === 'undefined' || process.env?.NODE_ENV !== 'test') {
+          void refreshCloudTrafficTelemetry();
+        }
         
         const current = _store.get(toolId);
         if (current?.queueItems) {

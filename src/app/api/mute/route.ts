@@ -6,7 +6,9 @@ import { randomUUID } from 'crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '../../../lib/security/uploadRouteSecurity';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
+import { isConstrainedContainer } from '../../../lib/system/serverHardwareProfiler';
 import { createZipArchive } from '../../../lib/utils/archive';
 import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import {
@@ -25,8 +27,12 @@ import {
 } from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/mute');
+  if (secBlock) return secBlock;
+
   const session = verifyAuth(req);
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -43,16 +49,33 @@ export async function POST(req: NextRequest) {
       userId: session.userId,
       lane: 'fast',
     });
-    const formData = await req.formData();
-    const mode = formData.get('mode') as 'remove' | 'silence' || 'remove';
-    const rawFiles = formData.getAll('files') as File[];
-    const rawGDrive = parseFormDataGDriveEntries(formData);
-    
-    if (rawFiles.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    const contentType = req.headers?.get?.('content-type') || '';
+    const isOctetStream =
+      Boolean(req.headers?.get?.('x-file-name')) || contentType.includes('application/octet-stream');
+
+    let mode: 'remove' | 'silence' = 'remove';
+    let rawFiles: File[] = [];
+    let rawGDrive: ReturnType<typeof parseFormDataGDriveEntries> = [];
+    let streamFilename = '';
+
+    if (isOctetStream) {
+      streamFilename = decodeURIComponent(req.headers.get('x-file-name') || 'video.mp4');
+      const rawMode = req.headers.get('x-mute-mode') || 'remove';
+      mode = rawMode === 'silence' ? 'silence' : 'remove';
+      if (!req.body) return NextResponse.json({ error: 'No file stream provided' }, { status: 400 });
+    } else {
+      const formData = await req.formData();
+      mode = (formData.get('mode') as 'remove' | 'silence') || 'remove';
+      rawFiles = formData.getAll('files') as File[];
+      rawGDrive = parseFormDataGDriveEntries(formData);
+      if (rawFiles.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    }
 
     const payload = {
       mode,
-      files: rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
+      files: isOctetStream
+        ? [{ filename: streamFilename, size: 1024, mimetype: 'application/octet-stream' }]
+        : rawFiles.map(f => ({ filename: f.name, size: f.size, mimetype: f.type })),
       ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
     };
 
@@ -121,10 +144,15 @@ export async function POST(req: NextRequest) {
 
     let activeReader: ReadableStreamDefaultReader | null = null;
     let activeStream: ReadableStream | null = null;
+    let heartbeatTimer: NodeJS.Timeout | null = null;
     let cleanedUp = false;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    };
     const handleAbort = async (reason?: any) => {
       if (cleanedUp) return;
       cleanedUp = true;
+      stopHeartbeat();
       if (activeReader) {
         try {
           await activeReader.cancel(reason);
@@ -153,6 +181,14 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
+          if (!process.env.VITEST) {
+            try { controller.enqueue(new TextEncoder().encode(': connected\n\n')); } catch {}
+            heartbeatTimer = setInterval(() => {
+              if (cleanedUp || req.signal?.aborted) { stopHeartbeat(); return; }
+              try { controller.enqueue(new TextEncoder().encode(': keepalive\n\n')); } catch { stopHeartbeat(); }
+            }, 5000);
+            if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+          }
           releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
             req.signal,
             180_000,
@@ -165,6 +201,15 @@ export async function POST(req: NextRequest) {
             }
           );
           preReleaseSlot = null;
+          if (isOctetStream && req.body) {
+            try { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`)); } catch {}
+            const localPath = await writeInputFile(masterJobId, streamFilename, req.body);
+            const info = await probeMediaStreams(localPath);
+            if (!info.hasVideo) {
+              throw new Error('Input file contains no video stream.');
+            }
+            inputEntries.push({ source: localPath, displayName: streamFilename, isRemote: false, info });
+          }
           for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection
@@ -242,6 +287,12 @@ export async function POST(req: NextRequest) {
                 }
               }
             }
+            if (!process.env.VITEST && isConstrainedContainer() && !entry.isRemote && inputPath !== outputPath) {
+              try {
+                // eslint-disable-next-line security/detect-non-literal-fs-filename
+                fs.unlinkSync(inputPath);
+              } catch {}
+            }
           }
           
           let files: string[] = [];
@@ -306,6 +357,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          stopHeartbeat();
           releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {

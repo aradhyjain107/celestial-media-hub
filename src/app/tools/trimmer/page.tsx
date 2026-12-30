@@ -25,7 +25,10 @@ import { canOffloadWavTrimInBrowser, processWavTrimOrMergeInBrowser, tryPreSlice
 import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
 import {
   acquireClientUploadTicket,
+  cancelClientAdmissionTicket,
   ClientAdmissionError,
+  extractUploadErrorMessage,
+  refreshCloudTrafficTelemetry,
   validateClientCloudRestrictions,
 } from '../../../lib/system/clientAdmission';
 
@@ -323,9 +326,10 @@ export default function AudioTrimmerPage() {
 
     const abortController = new AbortController();
     registerAbort(abortController);
+    let grantedTicketId: string | null = null;
     try {
       const totalLocalBytes = uploadFiles.reduce((s, f) => s + (f.size || 0), 0);
-      const ticketId = await acquireClientUploadTicket({
+      grantedTicketId = await acquireClientUploadTicket({
         lane: 'fast',
         payloadBytes: totalLocalBytes,
         signal: abortController.signal,
@@ -337,30 +341,63 @@ export default function AudioTrimmerPage() {
           });
         },
       });
-      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+      const ticketHeaders: Record<string, string> = grantedTicketId ? { 'x-admission-ticket': grantedTicketId } : {};
 
       updateJob({
         status: 'processing',
         progress: 0,
-        statusText: uploadFiles[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING AUDIO PROCESSOR...',
+        statusText: uploadFiles[0]?.size > 4 * 1024 * 1024 ? 'STREAMING MEDIA PAYLOAD...' : 'INITIALIZING AUDIO PROCESSOR...',
       });
 
-      const res = await authenticatedFetch('/api/audio-trim', {
-        method: 'POST',
-        headers: ticketHeaders,
-        body: formData,
-        signal: abortController.signal,
-      });
+      const isLargeSingleLocal =
+        uploadFiles.length === 1 && !isGDriveVirtualFile(uploadFiles[0]) && uploadFiles[0].size > 4 * 1024 * 1024;
+      const res = isLargeSingleLocal
+        ? await authenticatedFetch('/api/audio-trim', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-file-name': encodeURIComponent(uploadFiles[0].name),
+              'x-trim-mode': mode.toLowerCase(),
+              'x-output-format': selectedFormat.toLowerCase(),
+              ...(mode === 'TRIM'
+                ? {
+                    'x-start-time': String(effectiveStart),
+                    'x-end-time': String(effectiveEnd),
+                    'x-fade-in': String(effectiveFadeIn),
+                    'x-fade-out': String(effectiveFadeOut),
+                  }
+                : {}),
+              ...ticketHeaders,
+            },
+            body: uploadFiles[0],
+            signal: abortController.signal,
+          })
+        : await authenticatedFetch('/api/audio-trim', {
+            method: 'POST',
+            headers: ticketHeaders,
+            body: formData,
+            signal: abortController.signal,
+          });
 
       if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: 'Request failed' }));
-        const errorMessage = typeof err.error === 'string' ? err.error : JSON.stringify(err.error) || 'Request failed';
+        if (grantedTicketId) {
+          void cancelClientAdmissionTicket(grantedTicketId);
+          grantedTicketId = null;
+        }
+        void refreshCloudTrafficTelemetry();
+        const errorMessage = await extractUploadErrorMessage(res, 'Request failed');
         updateJob({ status: 'error', statusText: `ERROR: ${errorMessage}` });
         return;
       }
-      
+
+      grantedTicketId = null;
       startJob(res, abortController);
     } catch (err: any) {
+      if (grantedTicketId) {
+        void cancelClientAdmissionTicket(grantedTicketId);
+        grantedTicketId = null;
+      }
+      void refreshCloudTrafficTelemetry();
       if (err?.name === 'AbortError') return;
       if (err instanceof ClientAdmissionError) {
         updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });

@@ -13,8 +13,7 @@ import { problemJsonResponse } from './lib/agent/problemDetails';
 
 export const config = {
   matcher: [
-    '/api/:path*',
-    '/((?!_next/static|_next/image|favicon\\.svg|upi-qr\\.png|og-image\\.png|bootstrap-guard\\.js|hardware-probe-worker\\.js).*)',
+    '/((?!_next/static|_next/image|favicon\\.svg|upi-qr\\.png|og-image\\.png|bootstrap-guard\\.js|hardware-probe-worker\\.js|api/compress|api/convert|api/mute|api/audio-trim|api/hevc|api/v1/media/upload).*)',
   ],
 };
 
@@ -214,7 +213,7 @@ export function middleware(req: NextRequest) {
       headers: {
         'Access-Control-Allow-Origin': allowedOrigin,
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Admission-Ticket, X-File-Name',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Admission-Ticket, X-File-Name, X-Video-Codec, X-Video-Crf, X-Video-Preset, X-Resolution, X-Audio-Bitrate, X-Audio-Format, X-Image-Quality, X-Image-Format, X-Max-Dimension, X-Hardware-Accel, X-Output-Format, X-Preset, X-Speed, X-Strip-Audio, X-Strip-Metadata, X-Gif-Fps, X-Gif-Palette, X-Mute-Mode, X-Trim-Mode, X-Start-Time, X-End-Time, X-Fade-In, X-Fade-Out',
         'Access-Control-Max-Age': '86400',
         'Vary': 'Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site',
       },

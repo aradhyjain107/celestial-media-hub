@@ -14,6 +14,7 @@ import { randomUUID } from 'crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '../../../lib/security/uploadRouteSecurity';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { isPdfFile, convertPdfToImage } from '../../../lib/media/pdfRasterizer';
 import { createZipArchive } from '../../../lib/utils/archive';
@@ -37,6 +38,7 @@ import {
 } from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 const AUDIO_ONLY_FORMATS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus'];
 const VIDEO_FORMATS = ['mp4', 'mkv', 'mov', 'webm', 'gif'];
@@ -556,6 +558,9 @@ function resolveVisualizerSynthesis(opts: any) {
 }
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/convert');
+  if (secBlock) return secBlock;
+
   const session = verifyAuth(req);
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -645,7 +650,21 @@ export async function POST(req: NextRequest) {
         async start(controller) {
           const enc = new TextEncoder();
           let releaseSlot: (() => void) | null = null;
+          let hbTimer: NodeJS.Timeout | null = null;
           try {
+            if (!process.env.VITEST) {
+              try { controller.enqueue(enc.encode(': connected\n\n')); } catch {}
+              hbTimer = setInterval(() => {
+                if (cleanedUp || req.signal?.aborted) {
+                  if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+                  return;
+                }
+                try { controller.enqueue(enc.encode(': keepalive\n\n')); } catch {
+                  if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+                }
+              }, 5000);
+              if (typeof hbTimer.unref === 'function') hbTimer.unref();
+            }
             releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
               req.signal,
               180_000,
@@ -727,6 +746,7 @@ export async function POST(req: NextRequest) {
               cleanedUp = true;
             }
           } finally {
+            if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
             releaseSlot?.();
             (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(jobId);
             if (!cleanedUp) {

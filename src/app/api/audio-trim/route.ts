@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '../../../lib/security/uploadRouteSecurity';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
 import {
@@ -24,8 +25,12 @@ import {
 } from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/audio-trim');
+  if (secBlock) return secBlock;
+
   const session = verifyAuth(req);
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -42,36 +47,67 @@ export async function POST(req: NextRequest) {
       userId: session.userId,
       lane: 'fast',
     });
-    const formData = await req.formData();
-    const mode = formData.get('mode') as 'trim' | 'merge';
-    const outputFormat = formData.get('outputFormat') as string || 'mp3';
-    
-    const startTimeRaw = formData.get('startTime') as string;
-    const endTimeRaw = formData.get('endTime') as string;
-    const startTime = startTimeRaw !== null && startTimeRaw !== undefined && startTimeRaw !== '' ? parseFloat(startTimeRaw) : undefined;
-    const endTime = endTimeRaw !== null && endTimeRaw !== undefined && endTimeRaw !== '' ? parseFloat(endTimeRaw) : undefined;
-    
-    const fadeInRaw = formData.get('fadeIn') as string;
-    const fadeOutRaw = formData.get('fadeOut') as string;
-    const fadeIn = fadeInRaw !== null && fadeInRaw !== undefined && fadeInRaw !== '' ? parseFloat(fadeInRaw) : undefined;
-    const fadeOut = fadeOutRaw !== null && fadeOutRaw !== undefined && fadeOutRaw !== '' ? parseFloat(fadeOutRaw) : undefined;
-    const crossfadeRaw = formData.get('crossfade') as string;
-    const crossfade = crossfadeRaw !== null && crossfadeRaw !== undefined && crossfadeRaw !== '' ? parseFloat(crossfadeRaw) : undefined;
-    
-    const rawFiles = formData.getAll('files') as File[];
-    const rawGDrive = parseFormDataGDriveEntries(formData);
-    
-    if (rawFiles.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    const contentType = req.headers?.get?.('content-type') || '';
+    const isOctetStream =
+      Boolean(req.headers?.get?.('x-file-name')) || contentType.includes('application/octet-stream');
+
+    let mode: 'trim' | 'merge' = 'trim';
+    let outputFormat = 'mp3';
+    let startTime: number | undefined;
+    let endTime: number | undefined;
+    let fadeIn: number | undefined;
+    let fadeOut: number | undefined;
+    let crossfade: number | undefined;
+    let rawFiles: File[] = [];
+    let rawGDrive: ReturnType<typeof parseFormDataGDriveEntries> = [];
+    let streamFilename = '';
+
+    if (isOctetStream) {
+      streamFilename = decodeURIComponent(req.headers.get('x-file-name') || 'audio.mp3');
+      mode = (req.headers.get('x-trim-mode') === 'merge' ? 'merge' : 'trim');
+      outputFormat = req.headers.get('x-output-format') || 'mp3';
+      const sRaw = req.headers.get('x-start-time');
+      const eRaw = req.headers.get('x-end-time');
+      const fiRaw = req.headers.get('x-fade-in');
+      const foRaw = req.headers.get('x-fade-out');
+      if (sRaw) startTime = parseFloat(sRaw);
+      if (eRaw) endTime = parseFloat(eRaw);
+      if (fiRaw) fadeIn = parseFloat(fiRaw);
+      if (foRaw) fadeOut = parseFloat(foRaw);
+      if (!req.body) return NextResponse.json({ error: 'No file stream provided' }, { status: 400 });
+    } else {
+      const formData = await req.formData();
+      mode = formData.get('mode') as 'trim' | 'merge';
+      outputFormat = (formData.get('outputFormat') as string) || 'mp3';
+
+      const startTimeRaw = formData.get('startTime') as string;
+      const endTimeRaw = formData.get('endTime') as string;
+      startTime = startTimeRaw !== null && startTimeRaw !== undefined && startTimeRaw !== '' ? parseFloat(startTimeRaw) : undefined;
+      endTime = endTimeRaw !== null && endTimeRaw !== undefined && endTimeRaw !== '' ? parseFloat(endTimeRaw) : undefined;
+
+      const fadeInRaw = formData.get('fadeIn') as string;
+      const fadeOutRaw = formData.get('fadeOut') as string;
+      fadeIn = fadeInRaw !== null && fadeInRaw !== undefined && fadeInRaw !== '' ? parseFloat(fadeInRaw) : undefined;
+      fadeOut = fadeOutRaw !== null && fadeOutRaw !== undefined && fadeOutRaw !== '' ? parseFloat(fadeOutRaw) : undefined;
+      const crossfadeRaw = formData.get('crossfade') as string;
+      crossfade = crossfadeRaw !== null && crossfadeRaw !== undefined && crossfadeRaw !== '' ? parseFloat(crossfadeRaw) : undefined;
+
+      rawFiles = formData.getAll('files') as File[];
+      rawGDrive = parseFormDataGDriveEntries(formData);
+      if (rawFiles.length === 0 && rawGDrive.length === 0) return NextResponse.json({ error: 'No files provided' }, { status: 400 });
+    }
 
     const payload = {
-      mode, 
-      outputFormat, 
-      startTime, 
-      endTime, 
-      fadeIn, 
+      mode,
+      outputFormat,
+      startTime,
+      endTime,
+      fadeIn,
       fadeOut,
       crossfade,
-      files: rawFiles.map((f, i) => ({ filename: f.name, size: f.size, mimetype: f.type, order: i })),
+      files: isOctetStream
+        ? [{ filename: streamFilename, size: 1024, mimetype: 'application/octet-stream', order: 0 }]
+        : rawFiles.map((f, i) => ({ filename: f.name, size: f.size, mimetype: f.type, order: i })),
       ...(rawGDrive.length > 0 ? { gdriveUrls: rawGDrive } : {}),
     };
 
@@ -131,10 +167,15 @@ export async function POST(req: NextRequest) {
 
     let activeReader: ReadableStreamDefaultReader | null = null;
     let activeStream: ReadableStream | null = null;
+    let heartbeatTimer: NodeJS.Timeout | null = null;
     let cleanedUp = false;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    };
     const handleAbort = async (reason?: any) => {
       if (cleanedUp) return;
       cleanedUp = true;
+      stopHeartbeat();
       if (activeReader) {
         try {
           await activeReader.cancel(reason);
@@ -163,6 +204,14 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
+          if (!process.env.VITEST) {
+            try { controller.enqueue(new TextEncoder().encode(': connected\n\n')); } catch {}
+            heartbeatTimer = setInterval(() => {
+              if (cleanedUp || req.signal?.aborted) { stopHeartbeat(); return; }
+              try { controller.enqueue(new TextEncoder().encode(': keepalive\n\n')); } catch { stopHeartbeat(); }
+            }, 5000);
+            if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+          }
           releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
             req.signal,
             180_000,
@@ -176,6 +225,12 @@ export async function POST(req: NextRequest) {
           );
           preReleaseSlot = null;
           if (req.signal?.aborted || cleanedUp) return;
+          if (isOctetStream && req.body) {
+            try { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`)); } catch {}
+            const streamedPath = await writeInputFile(masterJobId, streamFilename, req.body);
+            if (req.signal?.aborted || cleanedUp) return;
+            inputEntries.push({ source: streamedPath, displayName: streamFilename, isRemote: false });
+          }
           const outputFileName = `output.${outputFormat}`;
           const outputPath = path.join(masterDir, outputFileName);
           let args: string[] = [];
@@ -373,6 +428,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          stopHeartbeat();
           releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {

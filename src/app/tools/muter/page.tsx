@@ -20,7 +20,10 @@ import {
 import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
 import {
   acquireClientUploadTicket,
+  cancelClientAdmissionTicket,
   ClientAdmissionError,
+  extractUploadErrorMessage,
+  refreshCloudTrafficTelemetry,
   validateClientCloudRestrictions,
 } from '../../../lib/system/clientAdmission';
 
@@ -115,9 +118,10 @@ export default function VideoMuter() {
 
     const abortController = new AbortController();
     registerAbort(abortController);
+    let grantedTicketId: string | null = null;
     try {
       const totalLocalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
-      const ticketId = await acquireClientUploadTicket({
+      grantedTicketId = await acquireClientUploadTicket({
         lane: 'fast',
         payloadBytes: totalLocalBytes,
         hardwareProfile,
@@ -130,30 +134,54 @@ export default function VideoMuter() {
           });
         },
       });
-      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+      const ticketHeaders: Record<string, string> = grantedTicketId ? { 'x-admission-ticket': grantedTicketId } : {};
 
       updateJob({
         status: 'processing',
         progress: 0,
-        statusText: files[0]?.size > 50 * 1024 * 1024 ? 'UPLOADING MEDIA PAYLOAD...' : 'INITIALIZING VIDEO MUTER...',
+        statusText: files[0]?.size > 4 * 1024 * 1024 ? 'STREAMING MEDIA PAYLOAD...' : 'INITIALIZING VIDEO MUTER...',
       });
 
-      const res = await authenticatedFetch((process.env.NEXT_PUBLIC_API_BASE_URL ?? '') + '/api/mute', {
-        method: 'POST',
-        headers: ticketHeaders,
-        body: formData,
-        signal: abortController.signal,
-      });
+      const isLargeSingleLocal =
+        files.length === 1 && !isGDriveVirtualFile(files[0]) && files[0].size > 4 * 1024 * 1024;
+      const res = isLargeSingleLocal
+        ? await authenticatedFetch((process.env.NEXT_PUBLIC_API_BASE_URL ?? '') + '/api/mute', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-file-name': encodeURIComponent(files[0].name),
+              'x-mute-mode': mode,
+              ...ticketHeaders,
+            },
+            body: files[0],
+            signal: abortController.signal,
+          })
+        : await authenticatedFetch((process.env.NEXT_PUBLIC_API_BASE_URL ?? '') + '/api/mute', {
+            method: 'POST',
+            headers: ticketHeaders,
+            body: formData,
+            signal: abortController.signal,
+          });
 
       if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: 'Mute request failed' }));
-        const errorMessage = typeof err.error === 'string' ? err.error : JSON.stringify(err.error) || 'Mute request failed';
+        if (grantedTicketId) {
+          void cancelClientAdmissionTicket(grantedTicketId);
+          grantedTicketId = null;
+        }
+        void refreshCloudTrafficTelemetry();
+        const errorMessage = await extractUploadErrorMessage(res, 'Mute request failed');
         updateJob({ status: 'error', statusText: `ERROR: ${errorMessage}` });
         return;
       }
 
+      grantedTicketId = null;
       startJob(res, abortController);
     } catch (err: any) {
+      if (grantedTicketId) {
+        void cancelClientAdmissionTicket(grantedTicketId);
+        grantedTicketId = null;
+      }
+      void refreshCloudTrafficTelemetry();
       if (err?.name === 'AbortError') return;
       if (err instanceof ClientAdmissionError) {
         updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });

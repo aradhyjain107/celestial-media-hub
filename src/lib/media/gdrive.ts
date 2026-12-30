@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ProblemCode } from '../agent/problemDetails';
 import { createJobDir, sanitizeFilename } from '../system/temp';
 import { isConstrainedContainer, type DeviceHardwareProfile } from '../system/serverHardwareProfiler';
+import { readMemoryTelemetry } from '../system/workloadGovernor';
 
 function safeSanitizeFilename(name: string): string {
   if (typeof sanitizeFilename === 'function') {
@@ -538,12 +539,19 @@ export function assertGdriveWorkloadAllowed(
 export function buildFfmpegInputArgs(
   source: string,
   isRemote: boolean,
-  remoteHeaders?: string
+  remoteHeaders?: string,
+  constrainDecoderThreads?: boolean
 ): string[] {
+  const shouldConstrain =
+    typeof constrainDecoderThreads === 'boolean'
+      ? constrainDecoderThreads
+      : !process.env.VITEST && readMemoryTelemetry().constrained;
+  const threadArgs = shouldConstrain ? ['-threads', '1'] : [];
   if (!isRemote) {
-    return ['-i', source];
+    return [...threadArgs, '-i', source];
   }
   return [
+    ...threadArgs,
     ...(remoteHeaders ? ['-headers', remoteHeaders] : []),
     '-reconnect', '1',
     '-reconnect_streamed', '1',

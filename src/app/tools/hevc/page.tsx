@@ -22,7 +22,11 @@ import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/
 import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
 import {
   acquireClientUploadTicket,
+  cancelClientAdmissionTicket,
   ClientAdmissionError,
+  extractUploadErrorMessage,
+  getLatestCloudTraffic,
+  refreshCloudTrafficTelemetry,
   validateClientCloudRestrictions,
 } from '../../../lib/system/clientAdmission';
 
@@ -288,9 +292,9 @@ export default function UniversalCompressorPage() {
     const localFiles = files.filter(f => !isGDriveVirtualFile(f));
     if (localFiles.length === 0) return;
 
-    // Skip server dry-run double-uploads on constrained 512 MB cloud containers or large payloads > 80 MB;
-    // the browser metadata physics model handles these instantaneously with zero server RAM pressure.
-    if (hardwareProfile && hardwareProfile.memoryGB <= 1.5) return;
+    // Skip server dry-run double-uploads on constrained 512 MB cloud containers (or while hardware profile is loading)
+    // or large payloads > 80 MB; the browser metadata physics model handles these instantaneously with zero server RAM pressure.
+    if (!hardwareProfile || hardwareProfile.memoryGB <= 1.5 || getLatestCloudTraffic()?.constrained) return;
     const totalBytes = localFiles.reduce((acc, f) => acc + f.size, 0);
     if (totalBytes > 80 * 1024 * 1024) return;
 
@@ -670,9 +674,10 @@ export default function UniversalCompressorPage() {
 
     const abortController = new AbortController();
     registerAbort(abortController);
+    let grantedTicketId: string | null = null;
     try {
       const totalLocalBytes = files.reduce((s, f) => s + (isGDriveVirtualFile(f) ? 0 : f.size), 0);
-      const ticketId = await acquireClientUploadTicket({
+      grantedTicketId = await acquireClientUploadTicket({
         lane: activeTab === 'VIDEO' ? 'heavy' : 'fast',
         payloadBytes: totalLocalBytes,
         kind: activeTab === 'VIDEO' ? 'videoEncode' : undefined,
@@ -687,19 +692,19 @@ export default function UniversalCompressorPage() {
           });
         },
       });
-      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+      const ticketHeaders: Record<string, string> = grantedTicketId ? { 'x-admission-ticket': grantedTicketId } : {};
 
       updateJob({
         status: 'processing',
         progress: 0,
         statusText: files.some(isGDriveVirtualFile)
           ? 'STREAMING GOOGLE DRIVE MEDIA...'
-          : (files[0]?.size > 50 * 1024 * 1024 ? 'STREAMING MEDIA TO COMPRESSOR...' : 'INITIALIZING COMPRESSOR...'),
+          : (files[0]?.size > 4 * 1024 * 1024 ? 'STREAMING MEDIA TO COMPRESSOR...' : 'INITIALIZING COMPRESSOR...'),
       });
 
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
       const isLargeSingleLocalFile =
-        files.length === 1 && !isGDriveVirtualFile(files[0]) && files[0].size > 50 * 1024 * 1024;
+        files.length === 1 && !isGDriveVirtualFile(files[0]) && files[0].size > 4 * 1024 * 1024;
 
       const res = isLargeSingleLocalFile
         ? await authenticatedFetch(`${apiBase}/api/compress`, {
@@ -730,14 +735,24 @@ export default function UniversalCompressorPage() {
           });
 
       if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: 'Compression request failed' }));
-        const errorMessage = typeof err.error === 'string' ? err.error : JSON.stringify(err.error) || 'Compression request failed';
+        if (grantedTicketId) {
+          void cancelClientAdmissionTicket(grantedTicketId);
+          grantedTicketId = null;
+        }
+        void refreshCloudTrafficTelemetry();
+        const errorMessage = await extractUploadErrorMessage(res, 'Compression request failed');
         updateJob({ status: 'error', statusText: `ERROR: ${errorMessage}` });
         return;
       }
 
+      grantedTicketId = null;
       startJob(res, abortController);
     } catch (err: any) {
+      if (grantedTicketId) {
+        void cancelClientAdmissionTicket(grantedTicketId);
+        grantedTicketId = null;
+      }
+      void refreshCloudTrafficTelemetry();
       if (err?.name === 'AbortError') return;
       if (err instanceof ClientAdmissionError) {
         updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });

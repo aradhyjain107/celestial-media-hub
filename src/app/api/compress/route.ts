@@ -8,6 +8,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { verifyAuth, registerJobOwner } from '../../../lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '../../../lib/security/uploadRouteSecurity';
 import { sanitizeError, sanitizeSseError } from '../../../lib/security/errors';
 import { createZipArchive } from '../../../lib/utils/archive';
 import { isConstrainedContainer, getServerHardwareProfile } from '../../../lib/system/serverHardwareProfiler';
@@ -17,6 +18,7 @@ import {
   acquireWorkloadSlot,
   assertCloudMediaCapability,
   assertRequestSizeAllowed,
+  enforceScratchDiskQuota,
   WorkloadLimitError,
 } from '../../../lib/system/workloadGovernor';
 import {
@@ -29,11 +31,15 @@ import {
 } from '../../../lib/media/gdrive';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp', '.tiff', '.heic', '.heif']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.alac']);
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/compress');
+  if (secBlock) return secBlock;
+
   const session = verifyAuth(req);
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -145,13 +151,8 @@ export async function POST(req: NextRequest) {
 
     const inputEntries: CompressInputEntry[] = [];
     const seenInputNames = new Set<string>();
-    if (isOctetStream) {
-      inputEntries.push({
-        source: await writeInputFile(masterJobId, streamFilename, req.body!),
-        displayName: streamFilename,
-        isRemote: false,
-      });
-    } else {
+    const deferOctetStreamWrite = isOctetStream;
+    if (!deferOctetStreamWrite) {
       for (let idx = 0; idx < rawFiles.length; idx++) {
         // eslint-disable-next-line security/detect-object-injection
         const f = rawFiles[idx];
@@ -216,10 +217,18 @@ export async function POST(req: NextRequest) {
 
     let activeReader: ReadableStreamDefaultReader | null = null;
     let activeStream: ReadableStream | null = null;
+    let heartbeatTimer: NodeJS.Timeout | null = null;
     let cleanedUp = false;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
     const handleAbort = async (reason?: any) => {
       if (cleanedUp) return;
       cleanedUp = true;
+      stopHeartbeat();
       if (activeReader) {
         try {
           await activeReader.cancel(reason);
@@ -248,6 +257,25 @@ export async function POST(req: NextRequest) {
       async start(controller) {
         let releaseSlot: (() => void) | null = null;
         try {
+          if (!process.env.VITEST) {
+            try {
+              controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            } catch {}
+            heartbeatTimer = setInterval(() => {
+              if (cleanedUp || req.signal?.aborted) {
+                stopHeartbeat();
+                return;
+              }
+              try {
+                controller.enqueue(new TextEncoder().encode(': keepalive\n\n'));
+              } catch {
+                stopHeartbeat();
+              }
+            }, 5000);
+            if (typeof heartbeatTimer.unref === 'function') {
+              heartbeatTimer.unref();
+            }
+          }
           releaseSlot = preReleaseSlot ?? await acquireWorkloadSlot(
             req.signal,
             180_000,
@@ -260,6 +288,23 @@ export async function POST(req: NextRequest) {
             }
           );
           preReleaseSlot = null;
+
+          if (deferOctetStreamWrite && req.body) {
+            if (!process.env.VITEST && isConstrainedContainer()) {
+              enforceScratchDiskQuota(32 * 1024 * 1024, 90 * 1000);
+            }
+            try {
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`));
+            } catch {}
+            const streamedPath = await writeInputFile(masterJobId, streamFilename, req.body);
+            if (req.signal?.aborted || cleanedUp) return;
+            inputEntries.push({
+              source: streamedPath,
+              displayName: streamFilename,
+              isRemote: false,
+            });
+          }
+
           const generatedFiles: { name: string; size: number; downloadUrl: string }[] = [];
 
           const allImagesLocal =
@@ -555,6 +600,8 @@ export async function POST(req: NextRequest) {
                 if (targetH) {
                   vfParts.unshift(`scale=-2:${targetH}`);
                 }
+              } else if (!process.env.VITEST && isConstrainedContainer()) {
+                vfParts.unshift("scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2");
               }
               if (vfParts.length > 0) {
                 args.push('-vf', vfParts.join(','));
@@ -624,6 +671,13 @@ export async function POST(req: NextRequest) {
                   size: stat.size,
                   downloadUrl: `/api/download?jobId=${masterJobId}&file=${encodeURIComponent(outputFileName)}`
                 });
+                // Free raw uploaded input file immediately on RAM-backed tmpfs containers
+                if (!process.env.VITEST && isConstrainedContainer() && !entry.isRemote && inputPath !== outputPath) {
+                  try {
+                    // eslint-disable-next-line security/detect-non-literal-fs-filename
+                    fs.unlinkSync(inputPath);
+                  } catch {}
+                }
               }
             } catch {
               // file stat error fallback
@@ -691,6 +745,7 @@ export async function POST(req: NextRequest) {
             cleanedUp = true;
           }
         } finally {
+          stopHeartbeat();
           releaseSlot?.();
           (globalThis as any)[Symbol.for('celestial.activeJobDirs')]?.delete?.(masterJobId);
           if (!cleanedUp) {

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuth } from '@/lib/security/auth';
+import { enforceUploadRouteSecurity, handleUploadRouteOptions } from '@/lib/security/uploadRouteSecurity';
 import { problemJsonResponse } from '@/lib/agent/problemDetails';
 import { stageStreamMediaUpload } from '@/lib/agent/mediaExecutor';
 import { AgentInputError } from '@/lib/media/remoteMedia';
@@ -7,8 +8,12 @@ import { acquirePreBodyWorkloadSlot, assertRequestSizeAllowed, WorkloadLimitErro
 import { sanitizeError } from '@/lib/security/errors';
 
 export const dynamic = 'force-dynamic';
+export { handleUploadRouteOptions as OPTIONS };
 
 export async function POST(req: NextRequest) {
+  const secBlock = enforceUploadRouteSecurity(req, '/api/v1/media/upload');
+  if (secBlock) return secBlock;
+
   const session = verifyAuth(req);
   if (!session) {
     return problemJsonResponse({

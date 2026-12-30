@@ -9,7 +9,10 @@ import { MasterHeader } from '../../components/ui/MasterHeader';
 import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
 import {
   acquireClientUploadTicket,
+  cancelClientAdmissionTicket,
   ClientAdmissionError,
+  extractUploadErrorMessage,
+  refreshCloudTrafficTelemetry,
   validateClientCloudRestrictions,
 } from '../../../lib/system/clientAdmission';
 
@@ -374,8 +377,9 @@ export default function YouTubeDownloader() {
 
     const abortController = new AbortController();
     registerAbort(abortController);
+    let grantedTicketId: string | null = null;
     try {
-      const ticketId = await acquireClientUploadTicket({
+      grantedTicketId = await acquireClientUploadTicket({
         lane: 'heavy',
         kind: 'youtube',
         batchCount,
@@ -390,7 +394,7 @@ export default function YouTubeDownloader() {
           });
         },
       });
-      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+      const ticketHeaders: Record<string, string> = grantedTicketId ? { 'x-admission-ticket': grantedTicketId } : {};
 
       updateJob({
         status: 'processing',
@@ -427,11 +431,17 @@ export default function YouTubeDownloader() {
       });
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Download failed' }));
-        const errorMessage = err.message || (typeof err.error === 'string' ? err.error : JSON.stringify(err.error)) || 'Download failed';
+        if (grantedTicketId) {
+          void cancelClientAdmissionTicket(grantedTicketId);
+          grantedTicketId = null;
+        }
+        void refreshCloudTrafficTelemetry();
+        const errorMessage = await extractUploadErrorMessage(res, 'Download failed');
         updateJob({ status: 'error', statusText: `ERROR: ${errorMessage}` });
         return;
       }
+
+      grantedTicketId = null;
 
       // Hand off to context if it's an SSE stream
       if (res.headers.get('content-type')?.includes('text/event-stream')) {
@@ -455,6 +465,11 @@ export default function YouTubeDownloader() {
         }, 60_000);
       }
     } catch (err: any) {
+      if (grantedTicketId) {
+        void cancelClientAdmissionTicket(grantedTicketId);
+        grantedTicketId = null;
+      }
+      void refreshCloudTrafficTelemetry();
       if (err?.name === 'AbortError') return;
       if (err instanceof ClientAdmissionError) {
         updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });

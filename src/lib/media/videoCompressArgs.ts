@@ -73,7 +73,7 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
   const encoder = codecMap[videoCodec] || 'libx265';
   if (constrained) {
     if (encoder === 'libx265') {
-      const safePreset = videoPreset === 'slow' || videoPreset === 'medium' ? 'superfast' : videoPreset;
+      const safePreset = videoPreset === 'slow' || videoPreset === 'medium' || videoPreset === 'fast' ? 'superfast' : videoPreset;
       return [
         '-threads', '1',
         '-c:v', 'libx265',
@@ -83,7 +83,7 @@ export async function buildSoftwareVideoCompressArgs(opts: SoftwareVideoCompress
         '-pix_fmt', 'yuv420p',
       ];
     }
-    const safePreset = videoPreset === 'slow' || videoPreset === 'medium' ? 'veryfast' : videoPreset;
+    const safePreset = videoPreset === 'slow' || videoPreset === 'medium' || videoPreset === 'fast' ? 'veryfast' : videoPreset;
     return [
       '-threads', '1',
       '-c:v', 'libx264',

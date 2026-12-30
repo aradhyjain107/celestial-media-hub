@@ -264,6 +264,53 @@ export async function cancelClientAdmissionTicket(ticketId: string): Promise<voi
   }
 }
 
+/**
+ * Extracts a human-readable diagnostic message from API JSON, RFC 9457 problem+json,
+ * or HTML proxy error responses (e.g. Render/Cloudflare 413/502/503/504).
+ */
+export async function extractUploadErrorMessage(res: Response, fallback: string): Promise<string> {
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    rawText = '';
+  }
+
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+        return parsed.error.trim();
+      }
+      if (typeof parsed.detail === 'string' && parsed.detail.trim().length > 0) {
+        return parsed.detail.trim();
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
+        return parsed.message.trim();
+      }
+      if (typeof parsed.title === 'string' && parsed.title.trim().length > 0) {
+        return `${parsed.title.trim()} (HTTP ${res.status})`;
+      }
+    } catch {
+      // Non-JSON response (e.g., HTML error page from Render/Cloudflare proxy)
+    }
+  }
+
+  if (res.status === 413) {
+    return 'Upload rejected (HTTP 413 Payload Too Large). Keep single uploads under 150 MB on the cloud node or run locally.';
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    return `Cloud server ran out of memory or timed out on this media (HTTP ${res.status}). Try 720p resolution, H.264, or Ultrafast preset, or run Celestial Media Hub locally.`;
+  }
+  if (res.status === 429) {
+    return 'Rate limit reached (HTTP 429). Please wait a few seconds and retry.';
+  }
+  if (res.status === 401 || res.status === 403) {
+    return `Session expired or request blocked (HTTP ${res.status}). Refresh the page and try again.`;
+  }
+  return res.status ? `${fallback} (HTTP ${res.status})` : fallback;
+}
+
 export async function acquireClientUploadTicket(opts: AcquireTicketOptions): Promise<string | null> {
   const forceInTest = Boolean((globalThis as Record<string, unknown>).__FORCE_CLIENT_ADMISSION_IN_TEST);
   if (isTestEnv() && !forceInTest) {

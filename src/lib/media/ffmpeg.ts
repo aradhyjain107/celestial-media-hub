@@ -351,11 +351,22 @@ export function getFfprobePath(): string {
   return path.join(dir, `ffprobe${ext}`);
 }
 
-export function buildFfmpegInputArgs(source: string, isRemote: boolean, remoteHeaders?: string): string[] {
+export function buildFfmpegInputArgs(
+  source: string,
+  isRemote: boolean,
+  remoteHeaders?: string,
+  constrainDecoderThreads?: boolean
+): string[] {
+  const shouldConstrain =
+    typeof constrainDecoderThreads === 'boolean'
+      ? constrainDecoderThreads
+      : !process.env.VITEST && getOptimalFfmpegThreads() === '1';
+  const threadArgs = shouldConstrain ? ['-threads', '1'] : [];
   if (!isRemote) {
-    return ['-i', source];
+    return [...threadArgs, '-i', source];
   }
   return [
+    ...threadArgs,
     ...(remoteHeaders ? ['-headers', remoteHeaders] : []),
     '-reconnect', '1',
     '-reconnect_streamed', '1',

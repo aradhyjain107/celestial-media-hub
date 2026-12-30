@@ -24,7 +24,10 @@ import { canOffloadImagesInBrowser, processImagesInBrowser } from '../../../lib/
 import { CloudRestrictionBanner } from '../../components/ui/CloudTrafficStatus';
 import {
   acquireClientUploadTicket,
+  cancelClientAdmissionTicket,
   ClientAdmissionError,
+  extractUploadErrorMessage,
+  refreshCloudTrafficTelemetry,
   validateClientCloudRestrictions,
 } from '../../../lib/system/clientAdmission';
 
@@ -404,9 +407,10 @@ export default function UniversalConverter() {
 
     const abortController = new AbortController();
     registerAbort(abortController);
+    let grantedTicketId: string | null = null;
     try {
       const totalLocalBytes = files.reduce((s, f) => s + (isGDriveVirtualFile(f) ? 0 : f.size), 0);
-      const ticketId = await acquireClientUploadTicket({
+      grantedTicketId = await acquireClientUploadTicket({
         lane: preset === 'remux' || isAudioFormat || isImageFormat ? 'fast' : 'heavy',
         payloadBytes: totalLocalBytes,
         kind: isGif ? 'gif' : workload === 'videoEncode' ? 'videoEncode' : undefined,
@@ -420,20 +424,20 @@ export default function UniversalConverter() {
           });
         },
       });
-      const ticketHeaders: Record<string, string> = ticketId ? { 'x-admission-ticket': ticketId } : {};
+      const ticketHeaders: Record<string, string> = grantedTicketId ? { 'x-admission-ticket': grantedTicketId } : {};
 
       updateJob({
         status: 'processing',
         progress: 0,
-        statusText: files[0]?.size > 50 * 1024 * 1024 ? 'STREAMING MEDIA TO TRANSCODE CORE...' : 'INITIALIZING CONVERTER...',
+        statusText: files[0]?.size > 4 * 1024 * 1024 ? 'STREAMING MEDIA TO TRANSCODE CORE...' : 'INITIALIZING CONVERTER...',
       });
 
       const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? '';
       let res: Response;
-      const isLargeSingleFile = files.length === 1 && !isGDriveVirtualFile(files[0]) && !isAudioToVideoMode && (files[0].size > 50 * 1024 * 1024);
+      const isLargeSingleFile = files.length === 1 && !isGDriveVirtualFile(files[0]) && !isAudioToVideoMode && (files[0].size > 4 * 1024 * 1024);
 
       if (isLargeSingleFile) {
-        // Zero-overhead direct streaming for large files > 50MB (bypasses 2GB undici multipart buffer bug)
+        // Zero-overhead direct streaming for large files > 4MB (bypasses undici multipart RAM buffering)
         res = await authenticatedFetch(`${apiBase}/api/convert`, {
           method: 'POST',
           headers: {
@@ -461,14 +465,20 @@ export default function UniversalConverter() {
       }
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Conversion failed' }));
-        const errorMessage = typeof err.error === 'string' ? err.error : JSON.stringify(err.error) || 'Conversion failed';
+        if (grantedTicketId) {
+          void cancelClientAdmissionTicket(grantedTicketId);
+          grantedTicketId = null;
+        }
+        void refreshCloudTrafficTelemetry();
+        const errorMessage = await extractUploadErrorMessage(res, 'Conversion failed');
         updateJob({
           status: 'error',
           statusText: `ERROR: ${errorMessage}`,
         });
         return;
       }
+
+      grantedTicketId = null;
 
       if (res.headers.get('content-type')?.includes('text/event-stream') || res.body) {
         startJob(res, abortController);
@@ -489,6 +499,11 @@ export default function UniversalConverter() {
         });
       }
     } catch (err: any) {
+      if (grantedTicketId) {
+        void cancelClientAdmissionTicket(grantedTicketId);
+        grantedTicketId = null;
+      }
+      void refreshCloudTrafficTelemetry();
       if (err?.name === 'AbortError') return;
       if (err instanceof ClientAdmissionError) {
         updateJob({ status: 'error', statusText: `ERROR: ${err.message}` });
