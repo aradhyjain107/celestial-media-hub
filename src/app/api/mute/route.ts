@@ -94,6 +94,15 @@ export async function POST(req: NextRequest) {
     }
     const inputEntries: MuteInputEntry[] = [];
     const seenInputNames = new Set<string>();
+    if (isOctetStream) {
+      const localPath = await writeInputFile(masterJobId, streamFilename, req.body!);
+      const info = await probeMediaStreams(localPath);
+      if (!info.hasVideo) {
+        cleanupJobDir(masterJobId);
+        return NextResponse.json({ error: 'Input file contains no video stream.' }, { status: 400 });
+      }
+      inputEntries.push({ source: localPath, displayName: streamFilename, isRemote: false, info });
+    }
     for (let idx = 0; idx < rawFiles.length; idx++) {
       // eslint-disable-next-line security/detect-object-injection
       const f = rawFiles[idx];
@@ -201,15 +210,6 @@ export async function POST(req: NextRequest) {
             }
           );
           preReleaseSlot = null;
-          if (isOctetStream && req.body) {
-            try { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`)); } catch {}
-            const localPath = await writeInputFile(masterJobId, streamFilename, req.body);
-            const info = await probeMediaStreams(localPath);
-            if (!info.hasVideo) {
-              throw new Error('Input file contains no video stream.');
-            }
-            inputEntries.push({ source: localPath, displayName: streamFilename, isRemote: false, info });
-          }
           for (let i = 0; i < inputEntries.length; i++) {
             if (req.signal?.aborted || cleanedUp) break;
             // eslint-disable-next-line security/detect-object-injection

@@ -615,6 +615,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'No file stream provided' }, { status: 400 });
       }
       ((globalThis as any)[Symbol.for('celestial.activeJobDirs')] ??= new Set<string>()).add(jobId);
+      const streamedInputPath = await writeInputFile(jobId, filename, req.body);
 
       let activeReader: ReadableStreamDefaultReader | null = null;
       let activeStream: ReadableStream | null = null;
@@ -678,7 +679,7 @@ export async function POST(req: NextRequest) {
             );
             preReleaseSlot = null;
             if (req.signal?.aborted || cleanedUp) return;
-            const inputPath = await writeInputFile(jobId, filename, req.body!);
+            const inputPath = streamedInputPath;
             if (req.signal?.aborted || cleanedUp) return;
             const outputFileName = `output.${outputFormat}`;
             const outputPath = path.join(masterDir, outputFileName);

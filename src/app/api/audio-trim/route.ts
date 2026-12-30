@@ -125,6 +125,13 @@ export async function POST(req: NextRequest) {
     }
     const inputEntries: TrimInputEntry[] = [];
     const seenInputNames = new Set<string>();
+    if (isOctetStream) {
+      inputEntries.push({
+        source: await writeInputFile(masterJobId, streamFilename, req.body!),
+        displayName: streamFilename,
+        isRemote: false,
+      });
+    }
     for (let idx = 0; idx < rawFiles.length; idx++) {
       // eslint-disable-next-line security/detect-object-injection
       const f = rawFiles[idx];
@@ -225,12 +232,6 @@ export async function POST(req: NextRequest) {
           );
           preReleaseSlot = null;
           if (req.signal?.aborted || cleanedUp) return;
-          if (isOctetStream && req.body) {
-            try { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`)); } catch {}
-            const streamedPath = await writeInputFile(masterJobId, streamFilename, req.body);
-            if (req.signal?.aborted || cleanedUp) return;
-            inputEntries.push({ source: streamedPath, displayName: streamFilename, isRemote: false });
-          }
           const outputFileName = `output.${outputFormat}`;
           const outputPath = path.join(masterDir, outputFileName);
           let args: string[] = [];

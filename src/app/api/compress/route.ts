@@ -151,8 +151,16 @@ export async function POST(req: NextRequest) {
 
     const inputEntries: CompressInputEntry[] = [];
     const seenInputNames = new Set<string>();
-    const deferOctetStreamWrite = isOctetStream;
-    if (!deferOctetStreamWrite) {
+    if (isOctetStream) {
+      if (!process.env.VITEST && isConstrainedContainer()) {
+        enforceScratchDiskQuota(32 * 1024 * 1024, 90 * 1000);
+      }
+      inputEntries.push({
+        source: await writeInputFile(masterJobId, streamFilename, req.body!),
+        displayName: streamFilename,
+        isRemote: false,
+      });
+    } else {
       for (let idx = 0; idx < rawFiles.length; idx++) {
         // eslint-disable-next-line security/detect-object-injection
         const f = rawFiles[idx];
@@ -288,22 +296,6 @@ export async function POST(req: NextRequest) {
             }
           );
           preReleaseSlot = null;
-
-          if (deferOctetStreamWrite && req.body) {
-            if (!process.env.VITEST && isConstrainedContainer()) {
-              enforceScratchDiskQuota(32 * 1024 * 1024, 90 * 1000);
-            }
-            try {
-              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ stage: 'uploading', progress: 1 })}\n\n`));
-            } catch {}
-            const streamedPath = await writeInputFile(masterJobId, streamFilename, req.body);
-            if (req.signal?.aborted || cleanedUp) return;
-            inputEntries.push({
-              source: streamedPath,
-              displayName: streamFilename,
-              isRemote: false,
-            });
-          }
 
           const generatedFiles: { name: string; size: number; downloadUrl: string }[] = [];
 
